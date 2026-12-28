@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # New advisories appear without a commit.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # hanko is macOS only. Intel, because GitHub often has no free arm64 Mac.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      # Nobody debugs here: compiles and links faster, and the cache stays small.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.x
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      # After rustup: the key contains the compiler version. Only main saves, pull requests read its cache.
+      # Not in release.yml: a release builds everything from source.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+      # Before cargo: the app embeds dist/.
+      - run: bun run build
+      - run: cargo test --workspace --locked
+      # Fails if something in the binary has no licence text, before a release does. The crates depend on the target.
+      - run: bun scripts/licenses.ts aarch64-apple-darwin > /dev/null
+      - run: bun scripts/licenses.ts x86_64-apple-darwin > /dev/null
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  audit:
+    uses: ./.github/workflows/audit.yml
+
+  secrets:
+    uses: ./.github/workflows/secrets.yml

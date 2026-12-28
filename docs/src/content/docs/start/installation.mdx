@@ -1,0 +1,77 @@
+---
+title: Installation
+description: Install hanko with Homebrew or build it from source.
+sidebar:
+  order: 2
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+hanko runs on **macOS** and is a single file: the `hanko` command, which also opens the app with `hanko app`. To sign in per folder, you
+also need `glab` for GitLab or `gh` for GitHub, for example from Homebrew.
+
+<Tabs>
+  <TabItem label="Homebrew">
+    Installs the latest [release](https://github.com/Pandoras-Calculator/hanko/releases):
+
+    ```sh
+    brew install pandoras-calculator/tap/hanko
+    ```
+  </TabItem>
+  <TabItem label="From source">
+    You need [Rust](https://rustup.rs), [Bun](https://bun.sh) and the Xcode Command Line Tools (`xcode-select --install`).
+
+    ```sh
+    git clone https://github.com/Pandoras-Calculator/hanko.git
+    cd hanko
+    bun install
+    bun run tauri build        # → target/release/hanko
+    mkdir -p ~/.local/bin && install -m 755 target/release/hanko ~/.local/bin/hanko
+    ```
+
+    `~/.local/bin` must be in your `PATH`.
+  </TabItem>
+  <TabItem label="Command only">
+    Without the app. This needs only [Rust](https://rustup.rs):
+
+    ```sh
+    git clone https://github.com/Pandoras-Calculator/hanko.git
+    cd hanko
+    cargo install --locked --path crates/hanko-cli
+    # → ~/.cargo/bin/hanko
+    ```
+  </TabItem>
+</Tabs>
+
+To make `glab` and `gh` in your terminal use the sign-in of the current folder, run this once:
+
+```sh
+hanko shell install
+```
+
+<Aside type="note" title="Not signed">
+hanko is not signed with a Developer ID. With Homebrew or your own build, you will not notice. If you download the archive with a
+browser, macOS blocks hanko. To unblock it:
+
+1. Verify that the archive comes from hanko's release workflow: `gh attestation verify hanko-*.tar.gz --repo Pandoras-Calculator/hanko`
+2. Unpack it and remove the block: `xattr -d com.apple.quarantine hanko`
+</Aside>
+
+## Check the installation
+
+```sh
+hanko --version
+hanko            # overview, empty at first
+```
+
+## Update
+
+hanko tells you when there is a new version. To install it:
+
+```sh
+hanko upgrade
+```
+
+This works for the Homebrew installation. If you built hanko from source, pull the changes and build it again.
+
+Next, set up [your first folder](../first-folder/).
