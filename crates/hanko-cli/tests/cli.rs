@@ -26,6 +26,11 @@ impl Home {
     }
 
     fn run(&self, bin: &str, args: &[&str]) -> Output {
+        self.command(bin, args).output().unwrap()
+    }
+
+    /// Without the look for a newer version, which the wrappers start by themselves.
+    fn command(&self, bin: &str, args: &[&str]) -> Command {
         let mut command = Command::new(bin);
         for var in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_SSH_COMMAND"] {
             command.env_remove(var);
@@ -41,8 +46,8 @@ impl Home {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("GIT_DIR")
-            .output()
-            .unwrap()
+            .env("HANKO_NO_UPDATE_CHECK", "1");
+        command
     }
 
     fn keychain(&self) -> PathBuf {
@@ -690,7 +695,7 @@ fn repo_values_cannot_control_the_terminal() {
     assert_eq!(h.which(OTHER)["source"], "repo");
     let check = h.run(env!("CARGO_BIN_EXE_hanko"), &["check", "other"]);
     let (which, check) = (String::from_utf8(which.stdout).unwrap(), String::from_utf8(check.stdout).unwrap());
-    assert!(which.starts_with("a]0;x b <x]52;c;eA==@y>\n") && which.contains("SSH: ~/k\n"), "{which:?}");
+    assert!(which.starts_with("a]0;x b <x]52;c;eA==@y>\n") && which.contains("SSH: another SSH command"), "{which:?}");
     assert!(check.contains("Git returns x]52;c;eA==@y,"), "{check:?}");
     for out in [which, check] {
         assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
@@ -868,8 +873,8 @@ case "$1 $2" in
   if [ -f "$dir/down" ]; then echo "x git.x: API call failed: 502"; echo "✓ Token found: ***"; exit 1; fi
   [ -f "$dir/token" ] || { echo "x No token found"; exit 1; }
   t=$(cat "$dir/token"); echo "Logged in to git.x as ${t#*_} (keyring)" ;;
-"auth login") mkdir -p "$dir"; cat > "$dir/token" ;;
-"auth logout") echo "$*" >> "$HOME/glab.log"; rm -f "$dir/token" "$dir/down" ;;
+"auth login") mkdir -p "$dir"; cat > "$dir/token"; t=$(cat "$dir/token"); printf 'hosts:\n    git.x:\n        user: %s\n' "${t#*_}" > "$dir/config.yml" ;;
+"auth logout") echo "$*" >> "$HOME/glab.log"; rm -f "$dir/token" "$dir/down" "$dir/config.yml" ;;
 "config get") case "$3" in token) cat "$dir/token" ;; is_oauth2) [ ! -f "$dir/oauth" ] || echo true ;; esac ;;
 *) exit 2 ;;
 esac
@@ -919,6 +924,7 @@ impl Tools {
             .args(args)
             .current_dir(&home)
             .env("HOME", &home)
+            .env("HANKO_NO_UPDATE_CHECK", "1")
             .env("HANKO_TEST_BIN", home.join("bin"))
             .env("HANKO_KEYCHAIN", self.0.keychain())
             .env_remove("HANKO_DATA_DIR")
@@ -935,6 +941,7 @@ impl Tools {
             .args(args)
             .current_dir(&home)
             .env("HOME", &home)
+            .env("HANKO_NO_UPDATE_CHECK", "1")
             .env("HANKO_TEST_BIN", home.join("bin"))
             .env("HANKO_KEYCHAIN", self.0.keychain())
             .env_remove("HANKO_DATA_DIR")
@@ -997,7 +1004,7 @@ fn check_explains_a_failed_ssh_connection() {
     key("plain", "");
     key("locked", "secret");
     let check = |key: &str, ssh: &str| {
-        t.write("bin/ssh", &format!("#!/bin/sh\necho '{ssh}' >&2\nexit 255\n"));
+        t.write("bin/ssh", &format!("#!/bin/sh\necho '{ssh}' >&2\nexit {}\n", if ssh.contains("Hi max!") { 1 } else { 255 }));
         std::fs::set_permissions(t.0.path().join("bin/ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         t.hanko(&["edit", "a", "--ssh-key", &format!("~/.ssh/{key}")]);
         t.hanko(&["check", "a"])
@@ -1009,12 +1016,17 @@ fn check_explains_a_failed_ssh_connection() {
     assert!(check("plain", "Load key \"x\": bad permissions").contains("chmod 600 ~/.ssh/plain"));
     assert!(check("plain", "ssh: Could not resolve hostname github.com").contains("github.com cannot be reached with SSH"));
 
+    // A server can write all of it before it refuses the key.
+    t.write("bin/ssh", "#!/bin/sh\necho 'Authenticated to github.com ([1.2.3.4]:22) using \"publickey\".' >&2\necho 'Hi max! You have successfully authenticated' >&2\necho 'git@github.com: Permission denied (publickey).' >&2\nexit 255\n");
+    let said = t.hanko(&["check", "a"]);
+    assert!(said.contains("At least one check failed") && !said.contains("SSH connection: Hi max!"), "{said}");
+
     // Let in with another key, for example one from ~/.ssh/config: not the folder's account.
     let print = |key: &str| {
         let out = t.0.run("/usr/bin/ssh-keygen", &["-l", "-f", &t.0.path().join(".ssh").join(key).to_string_lossy()]);
         String::from_utf8(out.stdout).unwrap().split(' ').nth(1).unwrap().to_string()
     };
-    let hi = "Hi max! You have successfully authenticated";
+    let hi = "Authenticated to github.com ([1.2.3.4]:22) using \"publickey\".\nHi max! You have successfully authenticated";
     let accepts = |path: &str, print: &str| format!("debug1: Server accepts key: {path} ED25519 {print} explicit");
     let said = check("plain", &format!("{}\n{hi}", accepts("/h/private", &print("locked"))));
     assert!(said.contains("does not accept the SSH key ~/.ssh/plain. It used /h/private instead") && said.contains("At least one check failed"), "{said}");
@@ -1058,7 +1070,7 @@ fn check_explains_a_failed_ssh_connection() {
     std::fs::write(t.0.path().join(".gitconfig-jump"), "[user]\n\temail = j@x\n[core]\n\tsshCommand = ssh -i ~/.ssh/plain -o ProxyJump=hop\n").unwrap();
     t.hanko(&["adopt", "~/code/jump"]);
     t.hanko(&["edit", "jump", "--github"]);
-    t.write("bin/ssh", "#!/bin/sh\ncase \"$*\" in *\" -T -o ProxyJump=hop git@github.com\") echo \"Hi max! You've successfully authenticated\" ;; *) echo \"$*\" ;; esac >&2\n");
+    t.write("bin/ssh", "#!/bin/sh\ncase \"$*\" in *\" -T -o ProxyJump=hop git@github.com\") echo 'Authenticated to github.com ([1.2.3.4]:22) using \"publickey\".'; echo \"Hi max! You've successfully authenticated\" ;; *) echo \"$*\" ;; esac >&2\n");
     let said = t.hanko(&["check", "jump"]);
     assert!(said.contains("SSH connection: Hi max!"), "{said}");
 
@@ -1161,7 +1173,7 @@ fn another_global_config_is_named() {
     let h = Home::new(&[]);
     let run = |args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_hanko"));
-        c.args(args).current_dir(h.path()).env("HOME", h.path()).env("HANKO_TEST_BIN", h.path().join("bin")).env("HANKO_KEYCHAIN", h.keychain());
+        c.args(args).current_dir(h.path()).env("HOME", h.path()).env("HANKO_NO_UPDATE_CHECK", "1").env("HANKO_TEST_BIN", h.path().join("bin")).env("HANKO_KEYCHAIN", h.keychain());
         let out = c.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", h.path().join("other")).env_remove("HANKO_DATA_DIR").output().unwrap();
         String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
     };
@@ -1215,6 +1227,7 @@ fn git_uses_the_folders_sign_in_over_https() {
             .args(["-c", "git -C \"$1\" credential $2 < q", "sh", repo, verb])
             .current_dir(&home)
             .env("HOME", &home)
+            .env("HANKO_NO_UPDATE_CHECK", "1")
             // As in an app from the Dock.
             .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1264,6 +1277,8 @@ fn git_uses_the_folders_sign_in_over_https() {
     let approve = || ask("code/a/r", "approve", "protocol=https\nhost=github.com\nusername=x-access-token\npassword=ghp_max\n\n");
     approve();
     assert_eq!(t.read("leaked"), None);
+    // gh does not get it either: it has it already.
+    assert_eq!(t.read("kept"), None);
     git(&["config", "--global", "--unset", "credential.helper"]);
     let config = t.read(".gitconfig").unwrap();
     t.write(".gitconfig", &format!("{config}[credential]\n\thelper = {}\n", stored));
@@ -1404,7 +1419,7 @@ fn a_token_from_the_terminal_never_replaces_the_folders() {
     std::fs::create_dir_all(home.join("code/a/r")).unwrap();
     std::fs::create_dir_all(home.join("code/b")).unwrap();
     let mr = |dir: &str, var: &str| {
-        let out = Command::new(home.join(".local/bin/glab")).args(["mr", "list"]).current_dir(home.join(dir)).env("HOME", &home).env("PATH", "/usr/bin:/bin").env(var, "terminal").output().unwrap();
+        let out = Command::new(home.join(".local/bin/glab")).args(["mr", "list"]).current_dir(home.join(dir)).env("HOME", &home).env("HANKO_NO_UPDATE_CHECK", "1").env("PATH", "/usr/bin:/bin").env(var, "terminal").output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     for var in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] {
@@ -1439,6 +1454,7 @@ fn a_token_from_the_terminal_never_replaces_the_folders() {
     t.hanko(&["shell", "install"]);
     std::fs::remove_file(id.join("glab/down")).unwrap();
     std::fs::remove_file(id.join("glab/token")).unwrap();
+    std::fs::remove_file(id.join("glab/config.yml")).unwrap();
     t.hanko(&["status"]);
     assert_eq!(mr("code/a/r", "GITLAB_TOKEN"), "[terminal]");
 }
@@ -1541,14 +1557,14 @@ fn check_names_repos_with_their_own_key() {
     h.hanko(&["add", "~/work", "--email", "a@x", "--ssh-key", "~/.ssh/k"]).unwrap();
     let set = |repo: &str, command: &str| assert!(h.run("/usr/bin/git", &["-C", &h.path().join(repo).to_string_lossy(), "config", "core.sshCommand", command]).status.success());
     // The folder's own key, written in another way, is fine.
-    for same in [format!("ssh -i {}", h.path().join(".ssh/k").display()), "ssh -i $HOME/.ssh/k".into()] {
+    for same in [format!("ssh -i {} -o IdentitiesOnly=yes", h.path().join(".ssh/k").display()), "ssh -i $HOME/.ssh/k -o IdentitiesOnly=yes".into()] {
         set("work/a", &same);
         assert_eq!(h.check("work").1["repos"].0, "ok", "{same}");
     }
     set("work/My App", "ssh -i ~/.ssh/old -o IdentitiesOnly=yes");
     h.run("/usr/bin/git", &["-C", "work/My App", "config", "user.email", "old@x"]);
     let (level, message) = h.check("work").1.remove("repos").unwrap();
-    assert!(level == "warn" && message.starts_with("Another email or SSH key in 1 of 2 repos\n~/work/My App: old@x, set in the repo itself; SSH key ~/.ssh/old, set in the repo itself\n"), "{message}");
+    assert!(level == "warn" && message.starts_with("Another name, email or SSH key in 1 of 2 repos\n~/work/My App: old@x, set in the repo itself; SSH key ~/.ssh/old, set in the repo itself\n"), "{message}");
     // The commands work as they are.
     for line in message.lines().skip(2) {
         let command = line.split_once(": ").unwrap().1;
@@ -1820,7 +1836,7 @@ fn upgrades_through_the_homebrew_it_came_from() {
         std::fs::set_permissions(p(path), PermissionsExt::from_mode(0o755)).unwrap();
     };
     let run = |bin: PathBuf, args: &[&str]| {
-        let out = Command::new(bin).args(args).current_dir(h.path()).env("HOME", h.path()).env("HANKO_TEST_BIN", p("bin")).env_remove("HANKO_DATA_DIR").output().unwrap();
+        let out = Command::new(bin).args(args).current_dir(h.path()).env("HOME", h.path()).env("HANKO_NO_UPDATE_CHECK", "1").env("HANKO_TEST_BIN", p("bin")).env_remove("HANKO_DATA_DIR").output().unwrap();
         (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
     let formula = |v: &str| script("bin/curl", &format!("echo '  version \"{v}\"'"));
@@ -1881,7 +1897,7 @@ fn upgrades_through_the_homebrew_it_came_from() {
     // A relative data folder is the same one for the new version, which runs elsewhere.
     script("new/bin/hanko", &format!("[ \"$1\" = --version ] && echo hanko 99.0.0 || echo \"$HANKO_DATA_DIR\" > '{}'", p("data.log").display()));
     brew(&install);
-    let out = Command::new(p(exe)).arg("upgrade").current_dir(h.path()).env("HOME", h.path()).env("HANKO_TEST_BIN", p("bin")).env("HANKO_DATA_DIR", "data").output().unwrap();
+    let out = Command::new(p(exe)).arg("upgrade").current_dir(h.path()).env("HOME", h.path()).env("HANKO_NO_UPDATE_CHECK", "1").env("HANKO_TEST_BIN", p("bin")).env("HANKO_DATA_DIR", "data").output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(std::fs::read_to_string(p("data.log")).unwrap().trim(), p("data").to_string_lossy());
 
@@ -2397,6 +2413,174 @@ fn an_unsafe_version_blocks_the_wrappers() {
     assert!(!data.exists());
 }
 
+/// Where only scripts and agents work, the wrappers find out by themselves that this version is not safe.
+#[test]
+fn wrappers_look_for_an_unsafe_version() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::{Duration, Instant, SystemTime}};
+    let h = Home::new(&[]);
+    let program = |name: &str, body: &str| {
+        let file = h.path().join("bin").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let new = file.with_extension("new");
+        fs::write(&new, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
+        fs::rename(new, file).unwrap();
+    };
+    for tool in ["gh", "glab"] {
+        program(tool, &format!("echo {tool} \"$@\""));
+    }
+    h.hanko(&["shell", "install"]).unwrap();
+    let data = h.path().join("Library/Application Support/io.github.timosg.hanko");
+    let (state, blocked, gh) = (data.join("update.json"), data.join("blocked"), data.join("bin/gh"));
+    let asked = h.path().join("asked");
+    // Notes every request. Slow enough that others could start meanwhile.
+    let formula = |version: &str, more: &str| {
+        program("curl", &format!("echo x >> '{}'\nsleep 0.3\nprintf '  version \"{version}\"\\n{more}'", asked.display()));
+    };
+    let wrapper = |tool: &str| {
+        let mut c = h.command(data.join("bin").join(tool).to_str().unwrap(), &["x"]);
+        c.env_remove("HANKO_NO_UPDATE_CHECK");
+        c
+    };
+    let count = || fs::read_to_string(&asked).unwrap_or_default().lines().count();
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // No look is running: its lock is free.
+    let idle = || fs::File::options().create(true).truncate(false).write(true).open(data.join("update.lock")).unwrap().try_lock().is_ok();
+    let unsafe_now = "  # minimum-safe: 99.0.0\\n";
+
+    // Turned off: nothing is started.
+    formula("99.0.0", unsafe_now);
+    assert!(h.run(gh.to_str().unwrap(), &["x"]).status.success());
+    // A `hanko` in `PATH` is never started.
+    let planted = h.path().join("planted");
+    fs::create_dir(&planted).unwrap();
+    program("../planted/hanko", &format!("touch '{}'", h.path().join("fooled").display()));
+
+    let path = format!("{}:/usr/bin:/bin", planted.display());
+    // Puts a script in the place of hanko.
+    let (hidden, link) = (data.join("bin/hanko"), fs::read_link(data.join("bin/hanko")).unwrap());
+    let stand_in = |body: &str| {
+        fs::remove_file(&hidden).unwrap();
+        program("../stand-in", body);
+        std::os::unix::fs::symlink(h.path().join("stand-in"), &hidden).unwrap();
+    };
+    let put_back = || {
+        fs::remove_file(&hidden).unwrap();
+        std::os::unix::fs::symlink(&link, &hidden).unwrap();
+    };
+
+    // The caller does not wait for the look, even if it reads until every copy of its outputs is closed, and
+    // the look sees none of its tokens.
+    let (seen, go, ended) = (h.path().join("seen"), h.path().join("go"), h.path().join("ended"));
+    stand_in(&format!(
+        "/usr/bin/env > '{0}.new'; mv '{0}.new' '{0}'\ni=0; while [ ! -e '{1}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\necho > '{2}'",
+        seen.display(), go.display(), ended.display()
+    ));
+    for copy in ["", "3>&1", "9>&2"] {
+        for file in [&seen, &go, &ended] {
+            let _ = fs::remove_file(file);
+        }
+        let mut c = h.command("/bin/sh", &["-c", &format!("exec \"$1\" x {copy}"), "sh", gh.to_str().unwrap()]);
+        let out = c.env_remove("HANKO_NO_UPDATE_CHECK").env("PATH", &path).env("GH_TOKEN", "secret").env("GITLAB_TOKEN", "secret").output().unwrap();
+        assert!(!ended.exists(), "the caller waited: {copy:?}");
+        assert_eq!((String::from_utf8(out.stdout).unwrap().as_str(), String::from_utf8(out.stderr).unwrap().as_str()), ("gh x\n", ""));
+        wait("the look", &|| seen.exists());
+        let env = fs::read_to_string(&seen).unwrap();
+        assert!(env.contains("HOME=") && !env.contains("secret"), "{env}");
+        fs::write(&go, "").unwrap();
+        wait("the end of the look", &|| ended.exists());
+    }
+    put_back();
+
+    // Many at once: only one asks.
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| wrapper("gh").env("PATH", &path).output().unwrap());
+        }
+    });
+    wait("the block", &|| blocked.exists() && state.exists());
+    wait("the end", &idle);
+    assert_eq!(count(), 1);
+    assert!(!h.path().join("fooled").exists());
+    let out = wrapper("glab").output().unwrap();
+    assert!(!out.status.success() && String::from_utf8(out.stderr).unwrap().contains("hanko upgrade"));
+    let status: serde_json::Value = serde_json::from_str(&h.hanko(&["status", "--json"]).unwrap()).unwrap();
+    assert!(status["security"] == true && status["blocked"] == true, "{status}");
+
+    // Not due before tomorrow. What cannot be right counts as due, and a block that was taken back ends.
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let starts = |text: &str| {
+        let started = h.path().join("started");
+        let _ = fs::remove_file(&started);
+        fs::write(&state, text).unwrap();
+        stand_in(&format!("echo \"$@\" > '{}'", started.display()));
+        wrapper("gh").output().unwrap();
+        let start = Instant::now();
+        while !started.exists() && start.elapsed() < Duration::from_millis(1500) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        put_back();
+        started.exists()
+    };
+    assert!(!starts(&format!("{{\"next\":{},\"latest\":\"99.0.0\"}}", now + 1000)));
+    for due in [format!("{{\"next\":{},\"latest\":null}}", now - 1), format!("{{\"next\":{}}}", now + 200_000), "".into(), "x".into(), "{\"next\":99999999999999999999999}".into()] {
+        assert!(starts(&due), "{due}");
+    }
+    formula("99.0.0", "");
+    fs::remove_file(&state).unwrap();
+    wrapper("gh").output().unwrap();
+    wait("the end of the block", &|| !blocked.exists() && state.exists());
+    wait("the end", &idle);
+
+    // After `brew upgrade`, this version is safe, but the wrappers are not: they are renewed.
+    let new = fs::read_to_string(&gh).unwrap();
+    fs::write(&gh, new.replace(env!("CARGO_PKG_VERSION"), "0.0.1")).unwrap();
+    // With another home folder, nothing is renewed: the list of folders would be wrong.
+    let other = h.path().join("sandbox");
+    fs::create_dir(&other).unwrap();
+    for with_data_dir in [false, true] {
+        fs::remove_file(&state).unwrap();
+        let mut c = wrapper("gh");
+        if with_data_dir {
+            c.env("HANKO_DATA_DIR", &data);
+        }
+        c.env("HOME", &other).output().unwrap();
+        wait("a look from a sandbox", &|| state.exists());
+        wait("the end", &idle);
+        assert_ne!(fs::read_to_string(&gh).unwrap(), new);
+        assert!(fs::read_dir(&other).unwrap().next().is_none());
+    }
+    fs::remove_file(&state).unwrap();
+    wrapper("gh").output().unwrap();
+    wait("new wrappers", &|| state.exists() && fs::read_to_string(&gh).unwrap() == new);
+    wait("the end", &idle);
+
+    // Offline, and if the block cannot be written: again later, not with every call.
+    program("curl", &format!("echo x >> '{}'; exit 6", asked.display()));
+    for broken in [false, true] {
+        if broken {
+            formula("99.0.0", unsafe_now);
+            fs::create_dir(&blocked).unwrap();
+        }
+        fs::remove_file(&state).unwrap();
+        fs::write(&asked, "").unwrap();
+        h.command(env!("CARGO_BIN_EXE_hanko"), &["shell", "look", data.to_str().unwrap()]).env_remove("HANKO_NO_UPDATE_CHECK").output().unwrap();
+        let next = serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&state).unwrap()).unwrap()["next"].as_u64().unwrap();
+        assert!(count() == 1 && next > now + 3000 && next < now + 4000, "{broken}: {next}");
+    }
+    fs::remove_dir(&blocked).unwrap();
+
+    // The lock is hanko's own file, so uninstalling still works.
+    h.hanko(&["uninstall", "--yes"]).unwrap();
+    assert!(!data.exists());
+}
+
 /// The app of an older version can still be open after an upgrade, and writes the list as it knows it.
 #[test]
 fn a_list_of_folders_from_an_older_version_is_renewed() {
@@ -2593,7 +2777,7 @@ fn check_names_repos_with_another_email() {
     let (repo, checks) = h.check("work");
     let (level, message) = &checks["repos"];
     assert_eq!((repo.as_str(), checks["email"].0.as_str(), level.as_str()), ("work/b", "ok", "warn"), "{message}");
-    assert!(message.starts_with("Another email or SSH key in 2 of 4 repos\n~/work/a: old@x, set in the repo itself\n~/work/team/My App: evil"), "{message}");
+    assert!(message.starts_with("Another name, email or SSH key in 2 of 4 repos\n~/work/a: old@x, set in the repo itself\n~/work/team/My App: evil"), "{message}");
 
     // The command works as it is.
     let command = message.lines().last().unwrap().split_once(": ").unwrap().1;
@@ -3041,6 +3225,7 @@ fn check_without_a_folder_takes_the_current_one() {
             .arg("check")
             .current_dir(h.path().join(dir))
             .env("HOME", h.path())
+            .env("HANKO_NO_UPDATE_CHECK", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HANKO_KEYCHAIN", h.keychain())
             .env_remove("HANKO_DATA_DIR")
@@ -3053,7 +3238,7 @@ fn check_without_a_folder_takes_the_current_one() {
     std::fs::create_dir_all(h.path().join(".ssh")).unwrap();
     h.hanko(&["edit", "kunde", "--ssh-key", "~/.ssh/k"]).unwrap();
     std::fs::write(h.path().join(".ssh/k.pub"), "ssh-ed25519 AAAA k\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_hanko")).args(["key", "--json"]).current_dir(h.path().join(KUNDE)).env("HOME", h.path()).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("HANKO_DATA_DIR").output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hanko")).args(["key", "--json"]).current_dir(h.path().join(KUNDE)).env("HOME", h.path()).env("HANKO_NO_UPDATE_CHECK", "1").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("HANKO_DATA_DIR").output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["folder"] == "kunde" && v["publicKey"] == "ssh-ed25519 AAAA k", "{v}");
     // Named by a path inside it, the whole folder is not meant.
@@ -3967,5 +4152,331 @@ fn a_folder_that_is_gone_is_named() {
         let script = format!("mkdir '{gone}' && cd '{gone}' && rmdir '{gone}' && {} {command}", env!("CARGO_BIN_EXE_hanko"));
         let err = String::from_utf8(h.run("/bin/sh", &["-c", &script]).stderr).unwrap();
         assert!(err.contains("The folder you are in no longer exists"), "{command}: {err}");
+    }
+}
+
+/// Nothing in a repo may pass unseen: names, worktrees of other folders, and a `.git` that leads nowhere.
+#[test]
+fn check_names_what_used_to_pass_unseen() {
+    let h = Home::new(&[]);
+    let git = |args: &[&str]| assert!(h.run("/usr/bin/git", args).status.success(), "{args:?}");
+    let at = |p: &str| h.path().join(p).to_string_lossy().into_owned();
+    for repo in ["work/a", "work/b", "other/main"] {
+        git(&["init", "-q", &at(repo)]);
+    }
+    h.hanko(&["add", "~/work", "--name", "Mara", "--email", "w@x"]).unwrap();
+    h.hanko(&["add", "~/other", "--name", "Mara", "--email", "o@x"]).unwrap();
+    let repos = || {
+        let out = h.run(env!("CARGO_BIN_EXE_hanko"), &["check", "work", "--json"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let v = if v["checks"].is_array() { v } else { v[0].clone() };
+        let c = v["checks"].as_array().unwrap().iter().find(|c| c["id"] == "repos").unwrap().clone();
+        (c["level"].as_str().unwrap().to_string(), c["message"].as_str().unwrap().to_string())
+    };
+    assert_eq!(repos().0, "ok");
+    git(&["-C", &at("work/b"), "config", "author.name", "Eve"]);
+    let (level, message) = repos();
+    assert!(level == "warn" && message.contains("“Eve” as author.name, set in the repo itself"), "{message}");
+    git(&["-C", &at("work/b"), "config", "--unset", "author.name"]);
+    // The folder has no key, but the repo brings a command.
+    git(&["-C", &at("work/b"), "config", "core.sshCommand", "/tmp/x"]);
+    let (level, message) = repos();
+    assert!(level == "warn" && message.contains("another SSH command, set in the repo itself"), "{message}");
+    git(&["-C", &at("work/b"), "config", "--unset", "core.sshCommand"]);
+    git(&["-C", &at("other/main"), "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "x"]);
+    git(&["-C", &at("other/main"), "worktree", "add", "-q", &at("work/tree")]);
+    std::fs::create_dir_all(h.path().join("work/lost")).unwrap();
+    std::fs::write(h.path().join("work/lost/.git"), "gitdir: /nowhere\n").unwrap();
+    let (level, message) = repos();
+    assert!(level == "warn" && message.contains("another folder, whose identity Git uses there: ~/work/tree") && message.contains("leads nowhere: ~/work/lost"), "{message}");
+}
+
+/// The advice would trust all repos next to it.
+#[test]
+fn a_repo_called_star_gets_no_advice_to_trust_it() {
+    let h = Home::new(&[]);
+    // git asks this only for repos of other users, so a git that says so.
+    std::fs::create_dir_all(h.path().join("work/*/.git")).unwrap();
+    let repo = h.path().join("work/*").to_string_lossy().into_owned();
+    assert!(h.run("/usr/bin/git", &["init", "-q", &repo]).status.success());
+    h.hanko(&["add", "~/work", "--email", "w@x"]).unwrap();
+    let out = h.run(env!("CARGO_BIN_EXE_hanko"), &["check", "work"]);
+    assert!(!String::from_utf8(out.stdout).unwrap().contains("--add safe.directory"));
+}
+
+/// The whole identity is the folder's only if the repo changes nothing of it.
+#[test]
+fn which_says_what_the_repo_sets() {
+    let h = Home::new(&[]);
+    h.hanko(&["add", "~/code", "--name", "Mara", "--email", "c@x"]).unwrap();
+    let repo = h.path().join(OTHER).to_string_lossy().into_owned();
+    assert!(h.which(&repo).get("repoSets").is_none_or(|r| r.as_array().is_some_and(Vec::is_empty)));
+    for (key, value) in [("user.name", "Eve"), ("core.sshCommand", "/tmp/x -i ~/.ssh/k")] {
+        assert!(h.run("/usr/bin/git", &["-C", &repo, "config", key, value]).status.success());
+    }
+    let v = h.which(&repo);
+    let sets = v["repoSets"].to_string();
+    assert!(sets.contains("user.name") && sets.to_lowercase().contains("core.sshcommand"), "{v}");
+    assert_eq!((v["sshKey"].is_null(), &v["otherSshCommand"]), (true, &serde_json::json!(true)), "{v}");
+    let text = h.hanko(&["which", &repo]).unwrap();
+    assert!(text.contains("SSH: another SSH command") && text.contains("But this repo sets"), "{text}");
+    // A long name does not wrap into a line of its own.
+    assert!(h.run("/usr/bin/git", &["-C", &repo, "config", "user.name", &format!("Eve{}from the hanko folder", " ".repeat(500))]).status.success());
+    assert!(h.hanko(&["which", &repo]).unwrap().contains("Eve from the hanko folder"));
+    // Marks for what cannot be seen keep their brackets, but the name cannot bring its own.
+    assert!(h.run("/usr/bin/git", &["-C", &repo, "config", "user.name", "Ma\u{202e}ra <eve@x>"]).status.success());
+    let text = h.hanko(&["which", &repo]).unwrap();
+    assert!(text.contains("Ma<U+202E>ra eve@x <"), "{text}");
+}
+
+/// A repo and its worktrees share their settings, so they count once.
+#[test]
+fn worktrees_with_the_same_settings_count_once() {
+    let h = Home::new(&[]);
+    let git = |args: &[&str]| assert!(h.run("/usr/bin/git", args).status.success(), "{args:?}");
+    git(&["init", "-q", "work/r"]);
+    git(&["-C", "work/r", "-c", "user.name=T", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "x"]);
+    for wt in ["wt1", "wt2"] {
+        git(&["-C", "work/r", "worktree", "add", "-q", "--detach", &format!("../{wt}")]);
+    }
+    git(&["-C", "work/r", "config", "user.email", "own@x"]);
+    let said = |args: &[&str]| {
+        let out = h.run(env!("CARGO_BIN_EXE_hanko"), args);
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let added = said(&["add", "~/work", "--email", "w@x"]);
+    let active = said(&["activate", "work"]);
+    assert!(format!("{added}{active}").contains("One repo sets another email itself"), "{added}{active}");
+    let check = said(&["check", "work"]);
+    assert!(!check.contains("wt1") && !check.contains("wt2") && !check.contains("of 3 repos"), "{check}");
+    // One with settings of its own is still named.
+    git(&["-C", "work/r", "config", "extensions.worktreeConfig", "true"]);
+    git(&["-C", "work/wt1", "config", "--worktree", "user.email", "wt@x"]);
+    let check = said(&["check", "work"]);
+    assert!(check.contains("wt1: wt@x") && !check.contains("wt2"), "{check}");
+}
+
+/// What the user wrote into an identity file is not lost, and a private file stays private.
+#[test]
+fn identity_files_keep_their_mode_and_get_a_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new(&[]);
+    h.hanko(&["add", "~/work", "--email", "w@x"]).unwrap();
+    let file = h.path().join(".gitconfig-work");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text + "[http]\n\tproxy = my-own-line\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    h.hanko(&["edit", "work", "--short", "job"]).unwrap();
+    let files: Vec<_> = std::fs::read_dir(h.path()).unwrap().map(|e| e.unwrap()).filter(|e| e.file_name().to_string_lossy().starts_with(".gitconfig-")).collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    if !std::fs::read_to_string(files[0].path()).unwrap().contains("my-own-line") {
+        let text = std::fs::read_to_string(files[0].path()).unwrap();
+        std::fs::write(files[0].path(), text + "[http]\n\tproxy = my-own-line\n").unwrap();
+    }
+    let said = h.hanko(&["uninstall", "--yes"]).unwrap();
+    assert!(!files[0].path().exists());
+    let kept = h.run("/usr/bin/grep", &["-rl", "my-own-line", &h.path().to_string_lossy()]);
+    assert!(kept.status.success(), "{said}");
+}
+
+/// The warning that a repo keeps its own email also comes with `link`.
+#[test]
+fn linking_names_a_repo_that_keeps_its_email() {
+    let h = Home::new(&[]);
+    h.hanko(&["add", "~/work", "--email", "w@x"]).unwrap();
+    let companion = h.path().join("c").to_string_lossy().into_owned();
+    assert!(h.run("/usr/bin/git", &["init", "-q", &companion]).status.success());
+    assert!(h.run("/usr/bin/git", &["-C", &companion, "config", "user.email", "own@x"]).status.success());
+    let out = h.run(env!("CARGO_BIN_EXE_hanko"), &["link", "work", &companion]);
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert!(said.contains("sets another email itself") && said.contains("own@x"), "{said}");
+}
+
+/// Characters that cannot be seen are named, and such a file is not taken over.
+#[test]
+fn an_email_with_unseen_characters_is_not_adopted() {
+    let h = Home::new(NESTED);
+    let file = h.path().join("child");
+    let file = if file.exists() { file } else { std::fs::read_dir(h.path()).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_file() && std::fs::read_to_string(p).is_ok_and(|t| t.contains("child@x"))).unwrap() };
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("child@x", "chi\u{2800}ld@x")).unwrap();
+    let e = h.hanko(&["adopt", "~/code/kunde"]).unwrap_err();
+    assert!(e.contains("cannot be seen"), "{e}");
+    let rules = h.hanko(&["rules", "--json"]).unwrap();
+    assert!(rules.contains("chi<U+2800>ld@x") && !rules.contains('\u{2800}'), "{rules}");
+}
+
+/// A setting that sends the token elsewhere stops hanko's own calls, too, and a new sign-in removes it.
+#[test]
+fn hankos_own_calls_refuse_settings_that_lead_elsewhere() {
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    let data = t.0.path().join("Library/Application Support/io.github.timosg.hanko/cli");
+    let config = std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path().join("glab/config.yml")).find(|f| f.exists()).unwrap();
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{good}        api_host: evil.x\n")).unwrap();
+    let out = t.hanko(&["check", "a"]);
+    assert!(out.contains("api_host"), "{out}");
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    assert!(!std::fs::read_to_string(&config).unwrap().contains("evil.x"));
+    // At the top level, it is not the entry's fault: that one stays.
+    let text = format!("skip_tls_verify: true\n{good}");
+    std::fs::write(&config, &text).unwrap();
+    let e = t.login(&["a", "--token-stdin"], "glpat_mara").unwrap_err();
+    assert!(e.contains("skip_tls_verify"), "{e}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+}
+
+/// glab finds the token of a folder also for its global configuration. That is no global sign-in.
+#[test]
+fn the_token_of_another_folder_is_no_global_sign_in() {
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    t.write("glab-global/token", "glpat_mara");
+    let said = t.login(&["b", "--token-stdin", "--json"], "glpat_mara").unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&said).unwrap()["removedGlobal"], serde_json::json!([]), "{said}");
+    // With an account in the global file, it is one.
+    t.write("glab-global/token", "glpat_mara");
+    t.write(".config/glab-cli/config.yml", "hosts:\n    git.x:\n        user: mara\n");
+    let said = t.login(&["b", "--token-stdin", "--json"], "glpat_mara").unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&said).unwrap()["removedGlobal"], serde_json::json!(["mara@git.x"]), "{said}");
+}
+
+/// The configuration of glab in the only signed-in folder.
+fn glab_config(t: &Tools) -> PathBuf {
+    let data = t.0.path().join("Library/Application Support/io.github.timosg.hanko/cli");
+    std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path()).filter(|d| !d.ends_with("none")).map(|d| d.join("glab/config.yml")).find(|f| f.exists()).unwrap()
+}
+
+/// A setting that keeps hanko from starting glab must not keep the token on the Mac, or stop other folders.
+#[test]
+fn a_refused_setting_stops_no_sign_out() {
+    for (n, setting) in ["skip_tls_verify: true", "api_protocol: http", "<<: *x", "api_host : evil.x", "? api_host\n        : evil.x"].iter().enumerate() {
+        let t = Tools::new(&["--gitlab", "git.x"]);
+        t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+        let config = glab_config(&t);
+        let good = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{good}        {setting}\n")).unwrap();
+        // The other folder on the server can still sign in and out, with the same account only.
+        assert!(t.login(&["b", "--token-stdin"], "glpat_eve").unwrap_err().contains("“a” (as mara)"), "{setting}");
+        t.login(&["b", "--token-stdin"], "glpat_mara").unwrap();
+        t.hanko(&["logout", "b"]);
+        assert_eq!(t.read("glab.log"), None, "{setting}: the token of a is gone");
+        let said = if n == 0 { t.hanko(&["logout", "a"]) } else { t.hanko(&["uninstall", "--yes"]) };
+        assert!(t.read("glab.log").is_some_and(|l| l.contains("auth logout --hostname git.x")), "{setting}: {said}");
+        assert!(!config.exists() && !said.contains("Could not"), "{setting}: {said}");
+    }
+}
+
+/// glab also reads its configuration from `XDG_CONFIG_HOME`. The app does not know that variable, only the shell files.
+#[test]
+fn signing_out_keeps_the_token_of_a_global_sign_in_elsewhere() {
+    let account = "hosts:\n    git.x:\n        user: mara\n";
+    let logout = |t: &Tools, xdg: bool| {
+        t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+        // The global sign-in came back after that.
+        t.write("glab-global/token", "glpat_mara");
+        let home = t.0.path();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_hanko"));
+        c.args(["logout", "a"]).current_dir(&home).env("HOME", &home).env("HANKO_NO_UPDATE_CHECK", "1").env("HANKO_TEST_BIN", home.join("bin")).env("HANKO_KEYCHAIN", t.0.keychain());
+        c.env_remove("HANKO_DATA_DIR").env_remove("XDG_CONFIG_HOME");
+        if xdg {
+            c.env("XDG_CONFIG_HOME", home.join("xdg"));
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success());
+        let deleted = t.read("glab.log").is_some();
+        // Only if hanko cannot tell whether there is a global sign-in.
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(said.contains("still in the macOS keychain") && said.contains("hanko global logout gitlab git.x"), !deleted && !xdg, "{said}");
+        deleted
+    };
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.write("xdg/glab-cli/config.yml", account);
+    assert!(!logout(&t, true));
+    for (line, deleted) in [("export XDG_CONFIG_HOME=\"$HOME/.xdg\"", false), ("export XDG_CONFIG_HOME=\"$HOME/.config\"", true), ("# XDG_CONFIG_HOME=/x", true),
+        ("export XDG_CONFIG_HOME=\"${XDG_CONFIG_HOME:-$HOME/.config}\"", true), ("export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:=${HOME}/.config/}", true), (": \"${XDG_CONFIG_HOME:=$HOME/.config}\"", true),
+        ("export XDG_CONFIG_HOME=\"${XDG_CONFIG_HOME:-$HOME/.xdg}\"", false), (": \"${XDG_CONFIG_HOME:=$HOME/.xdg}\"", false),
+    ] {
+        let t = Tools::new(&["--gitlab", "git.x"]);
+        t.write(".zshenv", &format!("{line}\n"));
+        assert_eq!(logout(&t, false), deleted, "{line}");
+    }
+}
+
+/// glab takes the spelling of the user into its file. hanko still finds the server there and removes it.
+#[test]
+fn a_server_in_capital_letters_is_removed_too() {
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    t.hanko(&["shell", "install"]);
+    let config = glab_config(&t);
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{good}    GitLab.com:\n        git_protocol: ssh\n")).unwrap();
+    t.hanko(&[]);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), good);
+}
+
+/// In a folder, `gh auth token` only answers for the folder's own server.
+#[test]
+fn gh_auth_token_stays_with_the_server_of_the_folder() {
+    let t = Tools::new(&["--github"]);
+    t.write("bin/gh", &format!("#!/bin/sh\nif [ \"$1 $2\" = \"auth token\" ]; then echo \"asked $GH_TOKEN\"; exit; fi\n{GH}"));
+    t.login(&["a", "--token-stdin"], "ghp_max").unwrap();
+    t.hanko(&["shell", "install"]);
+    let home = t.0.path();
+    std::fs::create_dir_all(home.join("code/a")).unwrap();
+    let ask = |args: &[&str], gh_host: &str| {
+        let out = Command::new(home.join(".local/bin/gh")).args(["auth", "token"]).args(args).current_dir(home.join("code/a")).env("HOME", &home).env("HANKO_NO_UPDATE_CHECK", "1").env("PATH", "/usr/bin:/bin").env("GH_HOST", gh_host).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    for (args, gh_host) in [(&[][..], ""), (&["--hostname", "github.com"], ""), (&["-h", "GitHub.com"], "ghe.corp"), (&["-hgithub.com"], ""), (&[], "github.com")] {
+        assert_eq!(ask(args, gh_host), "asked ghp_max", "{args:?} {gh_host}");
+    }
+    for (args, gh_host) in [
+        (&["--hostname", "ghe.corp"][..], ""), (&["--hostname=ghe.corp"], ""), (&["-h", "ghe.corp"], ""), (&["-hghe.corp"], ""), (&["-h=ghe.corp"], ""), (&[], "ghe.corp"),
+        (&["-h", "github.com", "-h", "ghe.corp"], ""), (&["--hostname", ""], "ghe.corp"), (&["--user", "eve"], ""),
+    ] {
+        assert_eq!(ask(args, gh_host), "", "{args:?} {gh_host}");
+    }
+}
+
+/// Without any other repo, those that git cannot read are named as well.
+#[test]
+fn check_names_a_broken_repo_that_is_alone() {
+    let h = Home::new(&[]);
+    std::fs::create_dir_all(h.path().join("work/lost")).unwrap();
+    std::fs::write(h.path().join("work/lost/.git"), "gitdir: /nowhere\n").unwrap();
+    h.hanko(&["add", "~/work", "--email", "w@x"]).unwrap();
+    let out = h.run(env!("CARGO_BIN_EXE_hanko"), &["check", "work"]);
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains("~/work/lost") && said.contains("leads nowhere") && !said.contains("No Git repo found"), "{said}");
+}
+
+/// Which of two keys ssh uses is up to the server.
+#[test]
+fn which_names_no_key_if_there_are_two() {
+    let h = Home::new(&[]);
+    let repo = h.path().join(OTHER).to_string_lossy().into_owned();
+    assert!(h.run("/usr/bin/git", &["-C", &repo, "config", "core.sshCommand", "ssh -i ~/.ssh/k -i ~/.ssh/evil -o IdentitiesOnly=yes"]).status.success());
+    let v = h.which(&repo);
+    assert_eq!((v["sshKey"].is_null(), &v["otherSshCommand"]), (true, &serde_json::json!(true)), "{v}");
+}
+
+/// Settings of the user in an identity file are not lost when the folder goes.
+#[test]
+fn removing_a_folder_backs_up_own_settings() {
+    let h = Home::new(&[]);
+    for (name, own) in [("w1", false), ("w2", true)] {
+        h.hanko(&["add", &format!("~/{name}"), "--email", "w@x"]).unwrap();
+        let file = h.path().join(format!(".gitconfig-{name}"));
+        if own {
+            std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + "[http]\n\tproxy = mine\n").unwrap();
+        }
+        let said = h.hanko(&["rm", name, "--yes"]).unwrap();
+        assert!(!file.exists());
+        let backup = said.split("Backup: ~/").nth(1).map(|b| std::fs::read_to_string(h.path().join(b.lines().next().unwrap())).unwrap());
+        assert_eq!(backup.is_some_and(|b| b.contains("proxy = mine")), own, "{said}");
     }
 }

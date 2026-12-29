@@ -10,6 +10,7 @@
 
 use crate::{cliscope, fsutil, paths, proc};
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -18,12 +19,15 @@ use std::time::{Duration, SystemTime};
 pub const STATE: &str = "update.json";
 /// In the data folder while this version is unsafe: the oldest safe one. The wrappers compare it with the version that wrote them.
 pub const BLOCKED: &str = "blocked";
+/// In the data folder: held while a wrapper's look runs, see [`lock`].
+pub const LOCK: &str = "update.lock";
 /// Set to anything: hanko never looks by itself. `hanko upgrade` still does.
 pub const OPT_OUT: &str = "HANKO_NO_UPDATE_CHECK";
 
 const FORMULA_URL: &str = "https://raw.githubusercontent.com/Pandoras-Calculator/homebrew-tap/HEAD/Formula/hanko.rb";
 const FORMULA: &str = "pandoras-calculator/tap/hanko";
-const DAY: u64 = 24 * 60 * 60;
+/// The wrappers use it, too: they start a look only when one is due.
+pub(crate) const DAY: u64 = 24 * 60 * 60;
 /// After a failed attempt (offline): not on every call, but well before the next day.
 const RETRY: u64 = 60 * 60;
 
@@ -96,10 +100,11 @@ pub fn check(data_dir: &Path) -> Result<(Update, Result<(), String>), String> {
     Ok((Update::new(data_dir, newest.version, newest.is_current_unsafe()), blocked))
 }
 
-/// Remembers a fresh answer. If the block fails, only until the next look, or the problem would be forgotten for a day.
+/// Remembers a fresh answer. If the block fails, only for a short time, or the problem would be forgotten for a day.
+/// Not for none at all: then every call of a wrapper would ask again.
 fn note(data_dir: &Path, newest: &Newest) -> Result<(), String> {
     let blocked = block(data_dir, newest.minimum_safe);
-    remember(data_dir, if blocked.is_ok() { now() + DAY } else { 0 }, Some(newest.version));
+    remember(data_dir, now() + if blocked.is_ok() { DAY } else { RETRY }, Some(newest.version));
     blocked
 }
 
@@ -116,12 +121,21 @@ pub fn hint(data_dir: &Path) -> Option<Update> {
     // Further away than a day: the clock was wrong back then.
     if state.next <= now || state.next > now + DAY {
         if let Ok(new) = fetch(Duration::from_secs(3)) {
-            let _ = note(data_dir, &new);
+            if let Err(e) = note(data_dir, &new) {
+                eprintln!("hanko: {e}");
+            }
             return Some(Update::new(data_dir, new.version, new.is_current_unsafe())).filter(|u| u.available);
         }
         remember(data_dir, now + RETRY, latest);
     }
     Some(Update::new(data_dir, latest?, is_unsafe(data_dir))).filter(|u| u.available)
+}
+
+/// For a look that a wrapper starts: many can start at once, and only one may ask. `None` if another one is
+/// at it, or if nothing can be written here: then the answer would be lost, and every call would ask again.
+pub(crate) fn lock(data_dir: &Path) -> Option<File> {
+    let lock = File::options().create(true).truncate(false).write(true).open(data_dir.join(LOCK)).ok()?;
+    lock.try_lock().ok().map(|()| lock)
 }
 
 fn now() -> u64 {

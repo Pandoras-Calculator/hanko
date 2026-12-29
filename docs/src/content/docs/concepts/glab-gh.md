@@ -16,7 +16,7 @@ Normally, signing in to `glab` or `gh` applies everywhere. hanko signs both in p
 2. Wrappers in `…/io.github.timosg.hanko/bin/{gh,glab}` look up the current folder (`pwd -P`) in `folders.tsv`, innermost first, set the
    matching config folder and start the real program. `gh` also gets the folder's token (see below).
    In a [worktree](../worktrees-companions/), the main repo's folder counts.
-3. Outside your folders, the wrappers point to an empty config folder. Nothing is signed in there, and they refuse `auth login`.
+3. Outside your folders, the wrappers point to a config folder without a sign-in, and they refuse `auth login`.
    They also refuse `gh auth token` and `gh auth git-credential`, because gh would otherwise return the token of any remaining global sign-in.
 4. Links in `~/.local/bin` (`gh`, `glab`, `hanko`) put the wrappers in your `PATH`. Your shell files stay unchanged, and hanko never
    overwrites files there that are not its own.
@@ -47,7 +47,8 @@ Calling a tool by its full path (`/opt/homebrew/bin/gh`) always bypasses hanko. 
 
 If your terminal sets a variable such as `GITLAB_TOKEN` or `GH_TOKEN`, for example in `~/.zshrc`, it does not count in a folder that is signed
 in: the wrappers use only the folder's token. Otherwise you would work with another account, and `glab` would send that token to the
-folder's server. In folders without a sign-in and outside your folders, `glab` and `gh` use the variable as usual.
+folder's server. The same goes for variables of `glab` that lead to another server or turn off a protection, such as `GITLAB_API_HOST` or `GLAB_SKIP_TLS_VERIFY`. In folders without
+a sign-in and outside your folders, `glab` and `gh` use the variables as usual.
 
 ## Git over https
 
@@ -147,6 +148,28 @@ both, and any command that names `github.localhost`, where gh does not use https
 hanko works with github.com and servers that end in `.ghe.com`. It does not support GitHub Enterprise Server, the version that companies run
 on a server of their own.
 
+## When the wrappers stop
+
+In a folder that is signed in, its token may only go to the folder's server, over https. The wrappers stop with a message that begins with
+`hanko: Stopped` before anything is sent if
+
+- `glab api` or `gh api` gets a whole address of another server or port, or one with `http://`. A path such as `user` always works.
+- an alias stands for `api`, and hanko cannot tell where it leads. Use `glab api` or `gh api` itself.
+- a setting in the folder's glab or gh leads to another server or turns off a protection, such as `api_host`, `api_protocol` or
+  `skip_tls_verify`. The message has the command that removes it. `glab config` and `gh config` always work, if `config` is the first word after the name.
+- hanko cannot read a setting or an alias for sure, because it is there twice or not written as `name: value` in a line of its own. gh and glab
+  themselves always write it that way.
+- the `pager`, `editor` or `browser` of gh is a program that hanko does not know: gh would hand it the token. If you want it, set it in the
+  terminal instead, for example as `GH_PAGER`.
+- glab's settings name a server without a sign-in, because glab could then use the token of another folder. Run `hanko` to put that right.
+
+hanko checks the same settings before it asks glab or gh itself, for example for `hanko status`. If a wrong
+setting is in the entry of the folder's GitLab server, signing in again removes it. Remove any other one yourself, with the command in the
+message: hanko does not sign you in before that, and changes nothing in the settings.
+
+This protects you from mistakes and from repos that try to lead a command elsewhere. It cannot protect you from a program that you start
+yourself and that wants the token, such as a gh extension or an alias that runs a shell.
+
 ## GitLab: settings inside a repo
 
 glab also reads `.git/glab-cli/config.yml` of the current repo. An unpacked archive can bring such a file and name another server for your
@@ -155,7 +178,8 @@ move the settings to `glab config set --global` and delete it.
 
 ## GitLab: shared keychain entries
 
-glab stores one token per server, not per folder. Signing out therefore deletes it only when no other folder uses it.
+glab stores one token per server, not per folder. Signing out therefore deletes it only when no other folder uses it, and neither does your
+global glab sign-in. If your shell files set `XDG_CONFIG_HOME` to a folder that the app does not know, the token stays.
 
 :::caution[Limit on GitLab]
 All folders on the **same GitLab server** share one account. hanko rejects a token for a different account instead of silently switching

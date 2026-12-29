@@ -47,10 +47,10 @@ jobs:
         run: scripts/changelog.sh "$VERSION"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.x
+          bun-version-file: package.json
           # Other workflows can write to the cache. What gets released comes from Bun itself.
           no-cache: true
-      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default stable
+      - run: rustup toolchain install 1.101.0 --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default 1.101.0
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run build
       - run: cargo test --workspace --locked
@@ -65,23 +65,43 @@ jobs:
           codesign --verify --strict "$arm"
           [ "$(lipo -archs "$intel")" = x86_64 ]
           "$intel" --version
-      - name: Formula
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          sha() { shasum -a 256 "target/dist/hanko-$VERSION-$1.tar.gz" | cut -d' ' -f1; }
-          scripts/formula.sh "$VERSION" "$(sha aarch64-apple-darwin)" "$(sha x86_64-apple-darwin)" > target/dist/hanko.rb
-          ruby -c target/dist/hanko.rb
-          scripts/changelog.sh "$VERSION" > target/dist/NOTES.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist
           path: target/dist/
           if-no-files-found: error
 
+  # The formula says what people install. So it does not come from the job above, but from the tagged commit
+  # and the archives, in a job that runs nothing but scripts of this repo.
+  formula:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist
+          path: dist
+      - name: Formula and text of the release
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sha() { sha256sum "dist/hanko-$version-$1.tar.gz" | cut -d' ' -f1; }
+          mkdir formula
+          scripts/formula.sh "$version" "$(sha aarch64-apple-darwin)" "$(sha x86_64-apple-darwin)" > formula/hanko.rb
+          ruby -c formula/hanko.rb
+          scripts/changelog.sh "$version" > formula/NOTES.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: formula
+          path: formula/
+          if-no-files-found: error
+
   # The only job that may write to the repo and sign; it runs no code from the build.
   release:
-    needs: [audit, secrets, build]
+    needs: [audit, secrets, build, formula]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Its required reviewer has to approve before anything is published.
@@ -95,22 +115,29 @@ jobs:
         with:
           name: dist
           path: dist
-      # Signed proof that the archives come from this workflow and commit:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: formula
+          path: formula
+      # Signed proof that the archives and the formula come from this workflow and commit:
       # `gh attestation verify <archive> --repo Pandoras-Calculator/hanko`. Private repos cannot have it.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         if: ${{ !github.event.repository.private }}
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/hanko-*.tar.gz
+            formula/hanko.rb
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The text of the release, not one of its files.
-          mv dist/NOTES.md "$RUNNER_TEMP/notes.md"
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "hanko $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          # By name: whatever else the build may have put there is not published.
+          version=${GITHUB_REF_NAME#v}
+          gh release create "$GITHUB_REF_NAME" "dist/hanko-$version-aarch64-apple-darwin.tar.gz" "dist/hanko-$version-x86_64-apple-darwin.tar.gz" formula/hanko.rb \
+            --repo "$GITHUB_REPOSITORY" --title "hanko $GITHUB_REF_NAME" --notes-file formula/NOTES.md
 
   tap:
-    needs: [build, release]
+    needs: [build, formula, release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
@@ -119,8 +146,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dist
-          path: dist
+          name: formula
+          path: formula
       - name: Push the formula to Pandoras-Calculator/homebrew-tap
         env:
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
@@ -138,7 +165,7 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth 1 git@github.com:Pandoras-Calculator/homebrew-tap.git tap
           mkdir -p tap/Formula
-          cp dist/hanko.rb tap/Formula/hanko.rb
+          cp formula/hanko.rb tap/Formula/hanko.rb
           cd tap
           git add Formula/hanko.rb
           git diff --cached --quiet && exit 0

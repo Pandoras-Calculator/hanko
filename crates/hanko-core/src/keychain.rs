@@ -53,24 +53,23 @@ pub fn store(profile_id: &str, label: &str, token: &str) -> Result<(), String> {
     if label.chars().any(|c| matches!(c, '"' | '\\') || c.is_control()) {
         return Err("Invalid label for the keychain".into());
     }
-    let mut hex: String = token.bytes().map(|b| format!("{b:02x}")).collect();
-    let mut line = format!("add-generic-password -U -s {SERVICE} -a {acct} -l \"{label}\" -X {hex}");
-    forge::wipe(&mut hex);
-    if let Some(k) = keychain_override() {
-        line.push_str(&format!(" \"{}\"", k.replace(['"', '\\'], "")));
-    }
-    line.push('\n');
+    let keychain = keychain_override().map_or(String::new(), |k| format!(" \"{}\"", k.replace(['"', '\\'], "")));
+    let start = format!("add-generic-password -U -s {SERVICE} -a {acct} -l \"{label}\" -X ");
+    // With all their space from the start: a string that grows leaves a copy behind that nobody wipes.
+    let mut hex = String::with_capacity(token.len() * 2);
+    token.bytes().flat_map(|b| [b >> 4, b & 15]).for_each(|d| hex.push(char::from(b"0123456789abcdef"[usize::from(d)])));
+    let mut line = String::with_capacity(start.len() + hex.len() + keychain.len() + 1);
+    [&start, &hex, &keychain, "\n"].into_iter().for_each(|part| line.push_str(part));
     let out = proc::run(Path::new(SECURITY), &["-i"], Some(line.as_bytes()), Duration::from_secs(20));
     forge::wipe(&mut line);
-    let out = out?;
-    if !out.success() {
-        return Err(format!(
-            "Could not save the token in the keychain{}{}",
-            forge::DETAILS,
-            forge::redact(&out.combined(), token)
-        ));
-    }
-    Ok(())
+    // `security` may repeat its input, with the token as it was in there.
+    let result = match out {
+        Ok(out) if out.success() => Ok(()),
+        Ok(out) => Err(format!("Could not save the token in the keychain{}{}", forge::DETAILS, forge::redact(&forge::redact(&out.combined(), token), &hex))),
+        Err(e) => Err(e),
+    };
+    forge::wipe(&mut hex);
+    result
 }
 
 /// The folder's token, `None` if it has none.

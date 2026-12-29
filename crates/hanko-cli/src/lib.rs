@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use hanko_core::checks::Level;
 use hanko_core::cliscope;
 use hanko_core::forge::{self, AuthStatus, Forge};
-use hanko_core::proc::one_line;
+use hanko_core::proc::{one_line, short};
 use hanko_core::paths::{command_arg, leaf, shell_arg};
 use hanko_core::profiles::{short_name, validate_host, Profile, TOO_LARGE};
 use hanko_core::reuse::LoginSource;
@@ -20,6 +20,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+/// Most characters of a name, email or key from a file in the text output.
+const MAX_VALUE: usize = 200;
 
 const ABOUT: &str = "The right Git identity in every folder: name, email, SSH key and glab/gh sign-in, \
 depending on where you work. Writes includeIf rules to ~/.gitconfig.";
@@ -208,6 +211,12 @@ enum ShellCmd {
     /// Bring existing wrappers up to this version (after `hanko upgrade`)
     #[command(hide = true)]
     Refresh,
+    /// Look for a newer version, at most once a day (the wrappers in this data folder start it in the background)
+    #[command(hide = true)]
+    Look {
+        /// The data folder of the wrapper
+        base: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -421,6 +430,9 @@ fn dispatch(h: &Hanko, out: &Out, cmd: Cmd) -> Result<(), String> {
                 if r.restored {
                     println!("  The folder uses your own rule with {} again", p.config_file.as_deref().unwrap_or("?"));
                 }
+                if let Some(b) = &r.backup {
+                    println!("  Its identity file had settings of your own. Backup: {b}");
+                }
                 warn(out, r.warning.as_deref());
             })
         }
@@ -460,8 +472,11 @@ fn dispatch(h: &Hanko, out: &Out, cmd: Cmd) -> Result<(), String> {
         Cmd::Login { folder, token_stdin, open, .. } => login(h, out, &folder, token_stdin, open),
         Cmd::Logout { folder } => {
             let p = h.find(&folder)?;
-            let st = h.logout(&p.id)?;
-            out.json_or(&st, || println!("{} “{}” is signed out of {}", out.ok(), p.name, st.host))
+            let r = h.logout(&p.id)?;
+            out.json_or(&r, || {
+                println!("{} “{}” is signed out of {}", out.ok(), p.name, r.status.host);
+                warn(out, r.warning.as_deref());
+            })
         }
         Cmd::Check { all: true, .. } => check_all(h, out),
         Cmd::Check { folder, .. } => check(h, out, folder.as_deref()),
@@ -513,7 +528,7 @@ fn dispatch(h: &Hanko, out: &Out, cmd: Cmd) -> Result<(), String> {
                     return Err(format!("You set up several folders called “{}” by hand\nPlease choose one:\n{}", one_line(&rule), commands.join("\n")));
                 }
             }
-            let found = all.iter().find(|r| r.adoptable).or(all.first()).ok_or_else(|| format!("No rule set up by hand for “{rule}”. `hanko rules` lists all rules."))?;
+            let found = all.iter().find(|r| r.adoptable).or(all.first()).ok_or_else(|| format!("No rule set up by hand for “{}”. `hanko rules` lists all rules.", one_line(&rule)))?;
             if !found.adoptable {
                 return Err(format!("hanko cannot take over the rule {}\n{}", found.condition, found.notes.join("\n")));
             }
@@ -525,6 +540,10 @@ fn dispatch(h: &Hanko, out: &Out, cmd: Cmd) -> Result<(), String> {
         }
         Cmd::Global { action } => global(h, out, action),
         Cmd::Shell { action: Some(ShellCmd::Refresh) } => h.refresh(),
+        Cmd::Shell { action: Some(ShellCmd::Look { base }) } => {
+            h.look_for_wrapper(&base);
+            Ok(())
+        }
         Cmd::Shell { action } => shell(h, out, action.unwrap_or(ShellCmd::Status)),
         Cmd::Upgrade { check } => upgrade(h, out, check),
         Cmd::Uninstall { yes } => uninstall(h, out, yes),
@@ -611,7 +630,7 @@ fn status(h: &Hanko, out: &Out, offline: bool) -> Result<(), String> {
             .zip(&auth)
             .map(|(v, a)| json!({ "folder": v, "auth": a.as_ref().and_then(|a| a.as_ref().ok()), "authError": a.as_ref().and_then(|a| a.as_ref().err()).map(|e| error_value(e)) }))
             .collect();
-        return out.print_json(&json!({ "folders": folders, "handmade": handmade, "unknown": unknown, "global": o.global, "shell": shell }));
+        return out.print_json(&json!({ "folders": folders, "handmade": handmade, "unknown": unknown, "global": o.global, "shell": shell, "security": update::is_unsafe(&h.data_dir), "blocked": cliscope::is_blocked(&h.data_dir) }));
     }
 
     for (v, a) in views.iter().zip(&auth) {
@@ -689,7 +708,7 @@ fn status(h: &Hanko, out: &Out, offline: bool) -> Result<(), String> {
         );
         let indent = " ".repeat(width + 6);
         // As git does: what the file does not set comes from the default identity.
-        println!("{indent}{} <{}>", id.name.or(o.global.name.clone()).unwrap_or_default(), id.email.unwrap_or_default());
+        println!("{indent}{} <{}>", short(&id.name.or(o.global.name.clone()).unwrap_or_default(), MAX_VALUE), short(&id.email.unwrap_or_default(), MAX_VALUE));
         if let Some(by) = &r.overridden_by {
             println!("{indent}{}", out.paint("33", &format!("Has no effect right now: Git uses the identity of {by}, whose rule comes later")));
         }
@@ -702,7 +721,7 @@ fn status(h: &Hanko, out: &Out, offline: bool) -> Result<(), String> {
         println!("  {} {}  {}", out.dot(Level::Warn), out.paint("1", &pad(leaf(dir), width)), out.paint("2", dir));
         let indent = " ".repeat(width + 6);
         match &id.email {
-            Some(email) => println!("{indent}{} <{email}>", id.name.as_ref().or(o.global.name.as_ref()).map_or("", |n| n)),
+            Some(email) => println!("{indent}{} <{}>", short(id.name.as_ref().or(o.global.name.as_ref()).map_or("", |n| n), MAX_VALUE), short(email, MAX_VALUE)),
             None if r.exists => println!("{indent}{}", out.paint("33", &format!("{} sets no email, so commits use your default one", r.file))),
             None => println!("{indent}{}", out.paint("33", &format!("Not active: {} is missing, so commits use your default identity", r.file))),
         }
@@ -721,7 +740,7 @@ fn status(h: &Hanko, out: &Out, offline: bool) -> Result<(), String> {
         println!("{indent}{}", out.paint("1", &format!("hanko add {}{short}{name} --email {}{key}", shell_arg(dir), id.email.as_deref().and_then(command_arg).unwrap_or("EMAIL".into()))));
     }
     println!();
-    let g = [o.global.name.clone(), o.global.email.clone().map(|e| format!("<{e}>"))].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let g = [o.global.name.as_deref().map(|n| short(n, MAX_VALUE)), o.global.email.as_deref().map(|e| format!("<{}>", short(e, MAX_VALUE)))].into_iter().flatten().collect::<Vec<_>>().join(" ");
     println!("  {} {}", out.paint("1", "Everywhere else:"), if g.is_empty() { out.paint("33", "no default identity. Run `hanko global set`") } else { g });
     if !(shell.installed && shell.shell) {
         println!("  {} {}", out.paint("1", "Terminal:"), out.paint("33", "glab/gh are still global. Run `hanko shell install`"));
@@ -784,11 +803,14 @@ fn which(h: &Hanko, out: &Out, path: Option<PathBuf>) -> Result<(), String> {
     result["altered"] = json!(altered);
     result["inactive"] = json!(inactive.map(|v| v.profile.name.clone()));
     out.json_or(&result, || {
-        let s = |k: &str| result[k].as_str().unwrap_or("");
+        // A repo can pad its values until they wrap into something like a line of hanko's own.
+        let s = |k: &str| short(result[k].as_str().unwrap_or(""), MAX_VALUE);
         let email = Some(s("email")).filter(|e| !e.is_empty()).map(|e| format!("<{e}>"));
-        let who = [Some(s("name").to_string()).filter(|n| !n.is_empty()), email].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        // From the name itself: the marks for characters that cannot be seen, such as `<U+202E>`, have to stay.
+        let name = short(&identity.name.as_deref().unwrap_or("").replace(['<', '>'], ""), MAX_VALUE);
+        let who = [Some(name).filter(|n| !n.is_empty()), email].into_iter().flatten().collect::<Vec<_>>().join(" ");
         println!("{}", if who.is_empty() { "No identity" } else { &who });
-        match s("source") {
+        match s("source").as_str() {
             "folder" if result["unknown"] == true => println!("{}", out.paint("33", &format!("from hanko's rule for {}, a folder hanko does not know\nTo see how to set it up again: hanko status", s("folder")))),
             "folder" => println!("{}", out.paint("2", &format!("from the hanko folder “{}”", s("folder")))),
             "handmade" => println!("{}", out.paint("2", &format!("from your own rule for {}", s("folder")))),
@@ -811,6 +833,12 @@ fn which(h: &Hanko, out: &Out, path: Option<PathBuf>) -> Result<(), String> {
         }
         if result["sshKey"].is_string() {
             println!("{}", out.paint("2", &format!("SSH: {}", s("sshKey"))));
+        } else if identity.other_ssh_command {
+            println!("{}", out.paint("33", "SSH: another SSH command, so hanko cannot say which key Git uses"));
+        }
+        let own: Vec<&str> = identity.repo_sets.iter().map(String::as_str).filter(|_| identity.source != "repo").collect();
+        if !own.is_empty() {
+            println!("{}", out.paint("33", &format!("But this repo sets {} itself (.git/config)", own.join(", "))));
         }
     })
 }
@@ -1175,7 +1203,7 @@ fn shell(h: &Hanko, out: &Out, action: ShellCmd) -> Result<(), String> {
             let c = h.wrapper_install(shell_files)?;
             (c.status, c.backups, c.missing)
         }
-        ShellCmd::Refresh => unreachable!("handled in dispatch"),
+        ShellCmd::Refresh | ShellCmd::Look { .. } => unreachable!("handled in dispatch"),
         ShellCmd::Remove => {
             let c = h.wrapper_remove()?;
             (c.status, c.backups, c.missing)
@@ -1282,7 +1310,8 @@ fn uninstall(h: &Hanko, out: &Out, yes: bool) -> Result<(), String> {
             println!("  • Give your own rule back: {dir} → {file}");
         }
         for f in &plan.managed_files {
-            println!("  • Delete {f}");
+            let backup = if plan.own_settings.contains(f) { " (it has settings of your own, so hanko makes a backup first)" } else { "" };
+            println!("  • Delete {f}{backup}");
         }
         if plan.shell_block || plan.wrapper {
             println!("  • Remove the glab/gh wrappers, their links in ~/.local/bin and hanko’s lines in shell files");

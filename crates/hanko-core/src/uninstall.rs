@@ -7,7 +7,7 @@
 //! recoverable) and the backups (the way back if anything was wrong).
 
 use crate::cliscope::{self, CliScope};
-use crate::gitconfig::GitConfigPaths;
+use crate::gitconfig::{self, GitConfigPaths};
 use crate::{instance, paths, update};
 use crate::profiles::{self, Profile};
 use serde::Serialize;
@@ -31,6 +31,8 @@ pub struct Plan {
     pub restore_rules: Vec<(String, String)>,
     /// `~/.gitconfig-<name>` files hanko wrote.
     pub managed_files: Vec<String>,
+    /// Those with settings of the user in them. They are deleted as well, but hanko makes a backup first.
+    pub own_settings: Vec<String>,
     /// At least one shell file (see `cliscope::SHELL_FILES`) has hanko's block.
     pub shell_block: bool,
     pub wrapper: bool,
@@ -75,6 +77,11 @@ fn managed_files(g: &GitConfigPaths, profiles: &[Profile]) -> Vec<std::path::Pat
         .collect()
 }
 
+/// The file has settings that hanko did not write, or cannot be read.
+pub(crate) fn has_own_settings(file: &Path) -> bool {
+    gitconfig::other_settings(file).map_or(true, |s| !s.is_empty())
+}
+
 fn logins(scope: &CliScope, profiles: &[Profile]) -> Vec<Login> {
     profiles
         .iter()
@@ -98,9 +105,16 @@ fn ssh_keys(g: &GitConfigPaths, profiles: &[Profile]) -> Vec<String> {
 
 /// Everything hanko itself creates in its data folder (plus write_atomic's
 /// temp files and Finder's `.DS_Store`).
-const OWN_ENTRIES: &[&str] = &["profiles.json", "folders.tsv", ".lock", instance::LOCK, instance::SOCKET, "known_hosts", cliscope::HTTPS, crate::companions::STATE, crate::update::STATE, crate::update::BLOCKED, "bin", "cli", ".DS_Store"];
+const OWN_ENTRIES: &[&str] = &["profiles.json", "folders.tsv", ".lock", instance::LOCK, instance::SOCKET, "known_hosts", cliscope::HTTPS, crate::companions::STATE, crate::update::STATE, crate::update::BLOCKED, crate::update::LOCK, "bin", "cli", ".DS_Store"];
 
-fn is_own_entry(name: &str) -> bool {
+/// The folders among them.
+const OWN_FOLDERS: &[&str] = &[cliscope::HTTPS, "bin", "cli"];
+
+fn is_own_entry(path: &Path, name: &str) -> bool {
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if is_dir != OWN_FOLDERS.contains(&name) {
+        return false;
+    }
     OWN_ENTRIES.contains(&name)
         || name
             .strip_prefix('.')
@@ -131,14 +145,15 @@ fn foreign_in(base: &Path, dir: &Path, own: impl Fn(&Path, &str) -> bool) -> std
 /// names, so their contents count too, as do those of `https`: `bin/` holds only wrappers and the link to hanko,
 /// `cli/` only `<profile id>/<gh|glab>/` (what is in those belongs to gh and glab).
 fn foreign_entries(base: &Path) -> std::io::Result<Vec<String>> {
-    let mut out = foreign_in(base, base, |_, n| is_own_entry(n))?;
+    let mut out = foreign_in(base, base, is_own_entry)?;
     if !out.is_empty() {
         return Ok(out);
     }
     out.extend(foreign_in(base, &base.join("bin"), |p, _| cliscope::is_own_bin_entry(p))?);
-    out.extend(foreign_in(base, &base.join(cliscope::HTTPS), |_, n| {
+    out.extend(foreign_in(base, &base.join(cliscope::HTTPS), |p, n| {
         let n = n.strip_prefix('.').and_then(|n| n.split_once(".tmp-")).map_or(n, |(file, _)| file);
-        n == cliscope::HTTPS_FOLDERS || profiles::is_valid_id(n) || n.strip_prefix(cliscope::BACK).is_some_and(|h| profiles::validate_host(h).is_ok_and(|v| v == h))
+        let named = n == cliscope::HTTPS_FOLDERS || profiles::is_valid_id(n) || n.strip_prefix(cliscope::BACK).is_some_and(|h| profiles::validate_host(h).is_ok_and(|v| v == h));
+        named && cliscope::is_own_https_entry(p)
     })?);
     let cli = base.join("cli");
     let unknown = foreign_in(base, &cli, |p, n| profiles::is_valid_id(n) && p.is_dir())?;
@@ -193,6 +208,7 @@ pub fn plan(g: &GitConfigPaths, scope: &CliScope, profiles: &[Profile]) -> Resul
         gitconfig_block: g.has_block()?,
         restore_rules: adopted(g, profiles, &entries),
         managed_files: managed_files(g, profiles).iter().map(|f| tilde(g, f)).collect(),
+        own_settings: managed_files(g, profiles).iter().filter(|f| has_own_settings(f)).map(|f| tilde(g, f)).collect(),
         shell_block: scope.any_shell_block(),
         wrapper: scope.installed() || scope.any_link(),
         logins: logins(scope, profiles),
@@ -217,6 +233,15 @@ pub fn run(g: &GitConfigPaths, scope: &CliScope, profiles: &[Profile]) -> Result
         }
     }
     for f in managed_files(g, profiles) {
+        if has_own_settings(&f) {
+            match gitconfig::backup_file(&f) {
+                Ok(b) => r.backups.push(tilde(g, &b)),
+                Err(e) => {
+                    r.errors.push(format!("{} stays, since it has settings of your own: {e}", tilde(g, &f)));
+                    continue;
+                }
+            }
+        }
         match std::fs::remove_file(&f) {
             Ok(()) => r.done.push(format!("Deleted {}", tilde(g, &f))),
             Err(e) => r.errors.push(format!("Could not delete {}: {e}", tilde(g, &f))),
@@ -231,7 +256,10 @@ pub fn run(g: &GitConfigPaths, scope: &CliScope, profiles: &[Profile]) -> Result
             continue;
         }
         match scope.folder_purge(p, profiles) {
-            Ok(()) => r.done.push(format!("Signed out of {} in “{}” ({host})", forge.cli(), p.name)),
+            Ok(kept) => {
+                r.done.push(format!("Signed out of {} in “{}” ({host})", forge.cli(), p.name));
+                r.done.extend(kept);
+            }
             Err(e) => {
                 signed_out = false;
                 r.errors.push(format!("Could not sign out of {} in “{}”: {e}", forge.cli(), p.name));
@@ -342,7 +370,7 @@ mod tests {
     /// `HANKO_DATA_DIR=~/work`) must survive with everything in it.
     #[test]
     fn refuses_foreign_files_inside_bin_and_cli() {
-        for file in ["bin/deploy.sh", "bin/gh", "cli/src/main.rs", "cli/notes.txt", "cli/none/gh.txt"] {
+        for file in ["bin/deploy.sh", "bin/gh", "cli/src/main.rs", "cli/notes.txt", "cli/none/gh.txt", "https/notes.txt", "https/work/notes.txt"] {
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().join("home");
             let base = home.join("work");

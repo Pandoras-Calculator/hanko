@@ -132,6 +132,14 @@ pub enum Cfg {
 }
 
 impl Cfg {
+    /// Refuses a folder's configuration that would send the token somewhere else. The global one is the user's own.
+    pub(crate) fn check(&self, forge: Forge, host: &str) -> Result<(), String> {
+        match self {
+            Cfg::Global => Ok(()),
+            Cfg::Folder(dir) => crate::cliscope::check_settings(dir, forge, host),
+        }
+    }
+
     pub fn env(&self, forge: Forge) -> proc::Env {
         let var = match forge {
             Forge::Gitlab => "GLAB_CONFIG_DIR",
@@ -430,7 +438,7 @@ pub fn plaintext_warning(cli: &str, files: &[PathBuf], token: &str) -> Option<St
 
 /// Removes `key`'s block from a YAML file, line by line so comments and
 /// formatting survive: below the top-level `parent:` key, or at the top level
-/// with `None`. `None` if the key isn't there.
+/// with `None`. `None` if the key isn't there. Upper and lower case do not count, as in the names of servers.
 pub fn without_yaml_key(text: &str, parent: Option<&str>, key: &str) -> Option<String> {
     let indent = |l: &str| l.len() - l.trim_start().len();
     let lines: Vec<&str> = text.lines().collect();
@@ -438,7 +446,7 @@ pub fn without_yaml_key(text: &str, parent: Option<&str>, key: &str) -> Option<S
         Some(p) => lines.iter().position(|l| l.trim_end() == format!("{p}:"))? + 1,
         None => 0,
     };
-    let is_key = |l: &str| [format!("{key}:"), format!("\"{key}\":"), format!("'{key}':")].iter().any(|k| l.trim() == k);
+    let is_key = |l: &str| [format!("{key}:"), format!("\"{key}\":"), format!("'{key}':")].iter().any(|k| l.trim().eq_ignore_ascii_case(k));
     let mut start = None;
     let mut child = None;
     for (i, l) in lines.iter().enumerate().skip(first) {
@@ -522,6 +530,7 @@ mod tests {
             without_yaml_key(cfg, Some("hosts"), "other.org").unwrap(),
             "git_protocol: ssh\nhosts:\n    gitlab.com:\n        # comment\n        token:\n        api_host: gitlab.com\n    git.example.org:\n        git_protocol: ssh\n        custom_headers: []\nlast_key: x\n"
         );
+        assert_eq!(without_yaml_key("hosts:\n    GitLab.com:\n        git_protocol: ssh\n    x.y:\n", Some("hosts"), "gitlab.com").unwrap(), "hosts:\n    x.y:\n");
         assert!(without_yaml_key(cfg, Some("hosts"), "example.org").is_none());
         assert!(without_yaml_key(cfg, Some("hosts"), "api_host").is_none());
         // gh's hosts.yml: hosts at the top level.

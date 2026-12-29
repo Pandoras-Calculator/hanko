@@ -59,10 +59,11 @@ fn ssh_command(key: &str) -> String {
     format!("ssh -i {key} -o IdentitiesOnly=yes")
 }
 
-/// One rule as hanko writes it. The path is quoted only if it needs to be.
+/// One rule as hanko writes it. The path is quoted only if it needs to be. The folder can come from a rule
+/// that someone wrote into the block by hand, so it is escaped, too.
 pub(crate) fn render_rule(dir: &str, path: &str) -> String {
     let path = if profiles::is_safe_path(path) { path.to_string() } else { quote(path) };
-    format!("[includeIf \"gitdir:{dir}\"]\n    path = {path}\n")
+    format!("[includeIf {}]\n    path = {path}\n", quote(&format!("gitdir:{dir}")))
 }
 
 /// More specific folders last, so they win on nested folders. Through a link the longer path is not
@@ -941,13 +942,20 @@ impl GitConfigPaths {
         let text = fs::read_to_string(old).map_err(|e| format!("Could not read {}: {e}", old.display()))?;
         let header = render_profile_config(p).lines().next().unwrap_or_default().to_string();
         let backup = if new.exists() { Some(backup_file(new)?) } else { None };
-        fsutil::write_atomic(new, format!("{header}\n{}", after_header(&text)).as_bytes())?;
+        // It may be for the user only.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(old).map_or(0o600, |m| m.permissions().mode() & 0o777);
+        fsutil::write_with_mode(new, format!("{header}\n{}", after_header(&text)).as_bytes(), mode)?;
         Ok(backup)
     }
 
     /// Deletes `~/.gitconfig-<name>` if the app wrote it. Adopted native
     /// files are never deleted.
     pub fn remove_managed_file(&self, p: &Profile) -> Result<(), String> {
+        // An adopted file is the user's, also if it starts like one of hanko's.
+        if p.config_file.is_some() {
+            return Ok(());
+        }
         let path = self.identity_file(p)?;
         if Self::is_managed_file(&path) {
             fs::remove_file(&path).map_err(|e| format!("Could not delete {}: {e}", path.display()))?;
@@ -1281,6 +1289,16 @@ mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn special_characters_in_a_folder_survive_a_rewrite() {
+        let dir = r#"~/a "b" \c/"#;
+        let block = render_block(&[entry(dir, "x")], home());
+        let rules = native::parse_rules(&block);
+        assert_eq!(rules.len(), 1, "{block}");
+        assert_eq!(rules[0].condition, format!("gitdir:{dir}"));
+        assert_eq!(render_block(&[(rules[0].condition["gitdir:".len()..].to_string(), rules[0].paths[0].clone())], home()), block);
     }
 
     #[test]

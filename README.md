@@ -98,9 +98,8 @@ Already have your own `includeIf` rules in `~/.gitconfig`? hanko lists them and 
 - **The way back:** `hanko uninstall` first shows what will happen, then undoes everything. SSH keys and backups stay.
 
 Read more about [~/.gitconfig](https://pandoras-calculator.github.io/hanko/concepts/gitconfig/),
-[glab and gh per folder](https://pandoras-calculator.github.io/hanko/concepts/glab-gh/),
-[worktrees and companions](https://pandoras-calculator.github.io/hanko/concepts/worktrees-companions/) and
-[security](https://pandoras-calculator.github.io/hanko/more/security/).
+[glab and gh per folder](https://pandoras-calculator.github.io/hanko/concepts/glab-gh/) and
+[worktrees and companions](https://pandoras-calculator.github.io/hanko/concepts/worktrees-companions/).
 
 ## Develop
 

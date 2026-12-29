@@ -16,7 +16,7 @@ let profiles: ProfileView[] = [
     forge: "gitlab",
     forgeHost: "git.example.org",
     applied: true,
-    exists: true,
+    exists: true, behindLink: null,
     profileFile: "~/.gitconfig-work",
   },
   {
@@ -29,7 +29,7 @@ let profiles: ProfileView[] = [
     forge: "github",
     forgeHost: "github.com",
     applied: false,
-    exists: true,
+    exists: true, behindLink: null,
     profileFile: "~/.gitconfig-github",
   },
   {
@@ -44,7 +44,7 @@ let profiles: ProfileView[] = [
     configFile: "~/.config/git/corp",
     applied: true,
     // Moved elsewhere in Finder.
-    exists: false,
+    exists: false, behindLink: null,
     profileFile: "~/.config/git/corp",
   },
 ];
@@ -165,7 +165,7 @@ export function installDevMock() {
         // New objects each time, like the real backend.
         return profiles.map((p) => ({ ...p }));
       case "save_profile": {
-        const p = { ...a.profile, id: a.profile.id || String(Date.now()), applied: false, exists: true, profileFile: `~/.gitconfig-${a.profile.name}` };
+        const p = { ...a.profile, id: a.profile.id || String(Date.now()), applied: false, exists: true, behindLink: null, profileFile: `~/.gitconfig-${a.profile.name}` };
         profiles = [...profiles.filter((x) => x.id !== p.id), p];
         return { ...p, warning: null };
       }
@@ -202,7 +202,7 @@ export function installDevMock() {
       case "delete_profile": {
         const gone = profiles.find((p) => p.id === a.profileId);
         profiles = profiles.filter((p) => p.id !== a.profileId);
-        return { restored: !!gone?.configFile && !!gone?.applied, warning: null };
+        return { restored: !!gone?.configFile && !!gone?.applied, backup: null, warning: null };
       }
       case "apply_git_config":
         profiles = profiles.map((p) => (p.id === a.profileId ? { ...p, applied: true } : p));
@@ -237,7 +237,7 @@ export function installDevMock() {
       case "auth_logout": {
         const p = profiles.find((x) => x.id === a.profileId)!;
         folderAuth[a.profileId] = { forge: p.forge!, host: p.forgeHost!, authenticated: false, refused: false, user: null, accounts: [], lines: [] };
-        return folderAuth[a.profileId];
+        return { ...folderAuth[a.profileId], warning: null };
       }
       case "reusable_logins":
         await sleep(900);
@@ -267,6 +267,7 @@ export function installDevMock() {
           gitconfigBlock: true,
           restoreRules: [["~/Documents/code/corp/", "~/.config/git/corp"]],
           managedFiles: profiles.filter((p) => !p.configFile).map((p) => p.profileFile),
+          ownSettings: [],
           shellBlock: wrapper.shellFiles.length > 0,
           wrapper: wrapper.installed,
           logins: profiles.filter((p) => p.forge).map((p) => ({ folder: p.name, cli: p.forge === "github" ? "gh" : "glab", host: p.forgeHost })),
@@ -346,7 +347,7 @@ x ${a.host}: API call failed: 403`;
           sshKeyPath: "~/.ssh/id_client",
           configFile: "~/.config/git/client",
           applied: true,
-          exists: true,
+          exists: true, behindLink: null,
           profileFile: "~/.config/git/client",
         };
         profiles = [...profiles, p];
@@ -368,7 +369,7 @@ x ${a.host}: API call failed: 403`;
               label: "Other repos",
               level: "warn",
               message:
-                "Another email or SSH key in 1 of 6 repos\n~/Documents/code/work/old-app: mara@home.example, set in the repo itself\nTo use the folder’s email, run this in the repo: git config --unset-all user.email",
+                "Another name, email or SSH key in 1 of 6 repos\n~/Documents/code/work/old-app: mara@home.example, set in the repo itself\nTo use the folder’s email, run this in the repo: git config --unset-all user.email",
             },
             { id: "ssh", label: "SSH connection", level: "ok", message: "Welcome to GitLab, @max!" },
             { id: "cli", label: "glab sign-in", level: "fail", message: "Not signed in to git.example.org. To sign in: hanko login work" },

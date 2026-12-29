@@ -17,6 +17,9 @@ export function FoundDetail(props: { rule: Rule; onAdopted: (p: ProfileView) => 
   const { rule } = props;
   const id = rule.identity;
   const keyExists = useKeyExists(id?.sshKey, rule);
+  // More than ssh with one key: it could be another program, so the key alone would not tell what Git runs.
+  // There is no `sshKey` if the shell could read the key in another way.
+  const ownCommand = id?.sshCommand && !(id.sshKey && /^ssh -i \S+( -o IdentitiesOnly=yes)?$/.test(id.sshCommand.trim())) ? id.sshCommand : null;
   const dir = rule.directory ?? "";
   const leaf = dir.replace(/\/+$/, "").split("/").pop() || dir;
   const warnings = rule.notes.filter((n) => !n.startsWith("Shown only"));
@@ -40,11 +43,13 @@ export function FoundDetail(props: { rule: Rule; onAdopted: (p: ProfileView) => 
                 }
               />
               <StatusRow
-                state={keyState(id?.sshKey, keyExists)}
+                state={ownCommand ? "warn" : keyState(id?.sshKey, keyExists)}
                 icon={<KeyRoundIcon />}
-                title={!id?.sshKey ? "No SSH key of its own" : keyExists === false ? "SSH key is missing" : "SSH key"}
+                title={ownCommand ? "SSH command of your own" : !id?.sshKey ? "No SSH key of its own" : keyExists === false ? "SSH key is missing" : "SSH key"}
                 text={
-                  !id?.sshKey ? (
+                  ownCommand ? (
+                    <span className="break-all font-mono">{ownCommand}</span>
+                  ) : !id?.sshKey ? (
                     "Your normal SSH settings apply."
                   ) : keyExists === false ? (
                     <>

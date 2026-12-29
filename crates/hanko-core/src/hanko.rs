@@ -26,6 +26,8 @@ pub struct ProfileView {
     /// repos use another identity now.
     pub exists: bool,
     pub profile_file: String,
+    /// The real folder, if `directory` leads there through a link. Git goes by the real one.
+    pub behind_link: Option<String>,
     /// Like `applied`, but also if something below the block overrides (part of) it.
     #[serde(skip)]
     pub in_block: bool,
@@ -57,6 +59,8 @@ pub struct SaveResult {
 pub struct DeleteResult {
     /// The folder went back to the user's own rule in `~/.gitconfig`.
     pub restored: bool,
+    /// Copy of the folder's identity file, if it had settings of the user in it.
+    pub backup: Option<String>,
     pub warning: Option<String>,
 }
 
@@ -76,6 +80,16 @@ pub struct FolderLogin {
     pub removed_global: Vec<String>,
 }
 
+/// Result of [`Hanko::logout`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderLogout {
+    #[serde(flatten)]
+    pub status: forge::AuthStatus,
+    /// A token stayed in the keychain because something that hanko cannot see may use it.
+    pub warning: Option<String>,
+}
+
 /// The identity commits get in one place (see [`Hanko::identity_at`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,7 +103,13 @@ pub struct IdentityAt {
     pub unknown: bool,
     pub name: Option<String>,
     pub email: Option<String>,
+    /// Only if git starts nothing but ssh with this key.
     pub ssh_key: Option<String>,
+    /// `core.sshCommand` is another program, or the repo itself adds options such as a proxy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_ssh_command: bool,
+    /// Settings of the identity that the repo sets itself, whatever `source` says about the email.
+    pub repo_sets: Vec<String>,
 }
 
 pub struct Hanko {
@@ -232,11 +252,22 @@ impl Hanko {
 
     /// [`Hanko::refresh_quietly`] only if the wrappers or their list of folders are outdated. `brew upgrade` cannot do it.
     pub fn renew_wrappers(&self) -> Result<(), String> {
-        if self.scope.installed() && (self.scope.is_outdated() || self.scope.has_old_map()) {
+        if self.scope.installed() && (self.scope.is_outdated() || self.scope.has_old_map() || self.store.load().is_ok_and(|p| self.scope.has_stray_servers(&p))) {
             return self.refresh_quietly();
         }
         update::unblock(&self.data_dir);
         Ok(())
+    }
+
+    /// The daily look for a newer version that a wrapper in `base` starts in the background. Nobody reads along.
+    pub fn look_for_wrapper(&self, base: &Path) {
+        let Some(_only) = update::lock(base) else { return };
+        // After a plain `brew upgrade`, this version is safe and the wrappers may not be: they go first. Only in
+        // the usual data folder of this `HOME`: a sandbox can have another one, and the list of folders would be written for that.
+        if self.data_dir == base && paths::is_usual_data_dir(base, &self.home) {
+            let _ = self.renew_wrappers();
+        }
+        let _ = update::hint(base);
     }
 
     pub(crate) fn git(&self) -> GitConfigPaths {
@@ -285,7 +316,7 @@ impl Hanko {
         // Without the identity file, git skips the rule and says nothing.
         let has_file = self.git().identity_file(&p).is_ok_and(|f| f.is_file());
         let in_block = GitConfigPaths::is_applied_in(entries, &p) && has_file;
-        ProfileView { exists, in_block, applied: in_block && !overridden, profile_file: p.include_path(), profile: p }
+        ProfileView { exists, behind_link: self.behind_link(&p), in_block, applied: in_block && !overridden, profile_file: p.include_path(), profile: p }
     }
 
     /// The folder's name on the disk if only its spelling differs, e.g. `~/code/` for `~/Code/`.
@@ -372,9 +403,9 @@ impl Hanko {
         }
         let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
         Err(if names.is_empty() {
-            format!("No folder “{query}”: hanko does not manage any folders yet")
+            format!("No folder “{}”: hanko does not manage any folders yet", proc::one_line(query))
         } else {
-            format!("No folder “{query}”. Known folders: {}", names.join(", "))
+            format!("No folder “{}”. Known folders: {}", proc::one_line(query), names.join(", "))
         })
     }
 
@@ -677,7 +708,9 @@ impl Hanko {
         // Another server or forge: the old folder login no longer applies.
         if let Some(prev) = previous.as_ref().filter(|prev| prev.forge.is_some() && (prev.forge, &prev.forge_host) != (saved.forge, &saved.forge_host)) {
             let others: Vec<Profile> = s.load()?.into_iter().filter(|o| o.id != prev.id).collect();
-            let failed = scope.folder_purge(prev, &others).err().map(|e| logout_warning(prev, &e));
+            // What a failed sign-out leaves would still count as a sign-in, and glab would go on with it.
+            let purged = scope.folder_purge(prev, &others).or_else(|e| scope.remove_folder_dirs(&prev.id).map_err(|more| format!("{e}\n{more}")).and(Err(e)));
+            let failed = purged.unwrap_or_else(|e| Some(logout_warning(prev, &e)));
             warning = [warning, failed].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"));
         }
         scope.write_map(&s.load()?)?;
@@ -695,6 +728,10 @@ impl Hanko {
             let was_applied = GitConfigPaths::is_applied_in(&entries, &removed);
             let own = removed.entries();
             entries.retain(|e| !own.contains(e));
+            // First, so that nothing has changed if it fails.
+            let file = g.identity_file(&removed)?;
+            let lost = removed.config_file.is_none() && GitConfigPaths::is_managed_file(&file) && crate::uninstall::has_own_settings(&file);
+            let backup = if lost { Some(paths::contract_tilde_with(&gitconfig::backup_file(&file)?.to_string_lossy(), &self.home)) } else { None };
             let native = removed.config_file.as_ref().filter(|_| was_applied && g.identity_file(&removed).is_ok_and(|f| f.exists()));
             match native {
                 Some(file) => g.release_rule(&entries, &removed.directory, file)?,
@@ -706,11 +743,11 @@ impl Hanko {
             scope.write_map(&rest)?;
             // Logout last: if a step above fails, the folder is still complete, login included.
             // glab/gh login of the folder: gone with it (shared keychain entries stay).
-            let mut warning = scope.folder_purge(&removed, &rest).err().map(|e| logout_warning(&removed, &e));
+            let mut warning = scope.folder_purge(&removed, &rest).unwrap_or_else(|e| Some(logout_warning(&removed, &e)));
             if let Err(e) = scope.remove_folder_dirs(&removed.id) {
                 warning = Some(warning.map_or(e.clone(), |w| format!("{w}\n{e}")));
             }
-            Ok(DeleteResult { restored: native.is_some(), warning })
+            Ok(DeleteResult { restored: native.is_some(), backup, warning })
         })
     }
 
@@ -844,9 +881,12 @@ impl Hanko {
         // Inside a repo git compares its rules with the git folder, for a worktree the main repo's.
         let git_dir = self.git_dir(path);
         // Outside a repo git would answer too, but without the rules for folders.
-        let mut set = git_dir.as_ref().and_then(|_| self.git_identity(path).ok()).unwrap_or_default();
+        let mut set = git_dir.as_ref().map(|_| self.git_identity(path)).transpose()?.unwrap_or_default();
         // git takes an empty one as not set.
-        set.retain(|key, (_, _, value)| !(key.starts_with("author.") && value.is_empty()));
+        set.retain(|key, (_, _, value)| !((key.starts_with("author.") || key.starts_with("committer.")) && value.is_empty()));
+        let is_own = |scope: &str| matches!(scope, "local" | "worktree");
+        let mut repo_sets: Vec<String> = set.iter().filter(|(_, (scope, ..))| is_own(scope)).map(|(key, _)| key.replace("core.sshcommand", "core.sshCommand").replace("signingkey", "signingKey")).collect();
+        repo_sets.sort();
         let target = git_dir.unwrap_or_else(|| path.to_path_buf());
         let applies = |r: &&native::Rule| r.directory.as_deref().is_none_or(|d| self.is_within(&target, d));
 
@@ -854,17 +894,20 @@ impl Hanko {
             let file = paths::contract_tilde_with(&file, &self.home);
             let (source, folder, unknown) = match o.rules.iter().rev().filter(applies).find(|r| r.file == file) {
                 Some(r) => of_rule(r),
-                None if matches!(scope.as_str(), "local" | "worktree") => ("repo", None, false),
+                None if is_own(&scope) => ("repo", None, false),
                 None => ("global", None, false),
             };
+            let command = set.remove("core.sshcommand").filter(|(_, _, c)| !c.is_empty());
+            let ssh_key = command.as_ref().and_then(|(scope, _, c)| native::plain_ssh_key(c, &self.home, !is_own(scope)));
             let mut value = |key| set.remove(key).map(|(_, _, v)| v);
-            let ssh_key = value("core.sshcommand").as_deref().and_then(native::ssh_key_from_command);
-            return Ok(IdentityAt { source, folder, unknown, name: value("author.name").or_else(|| value("user.name")), email: Some(email), ssh_key });
+            return Ok(IdentityAt { source, folder, unknown, name: value("author.name").or_else(|| value("user.name")), email: Some(email), other_ssh_command: command.is_some() && ssh_key.is_none(), ssh_key, repo_sets });
         }
         let rule = o.rules.iter().rev().filter(|r| r.directory.is_some()).filter(applies).find(|r| r.identity.as_ref().is_some_and(|i| i.email.is_some()));
         let (source, folder, unknown) = rule.map_or(("global", None, false), of_rule);
         let own = rule.and_then(|r| r.identity.clone()).unwrap_or_default();
-        Ok(IdentityAt { source, folder, unknown, name: own.name.or(o.global.name), email: own.email.or(o.global.email), ssh_key: own.ssh_key.or(o.global.ssh_key) })
+        let command = own.ssh_command.or(o.global.ssh_command);
+        let ssh_key = command.as_ref().and_then(|c| native::plain_ssh_key(c, &self.home, true));
+        Ok(IdentityAt { source, folder, unknown, name: own.name.or(o.global.name), email: own.email.or(o.global.email), other_ssh_command: command.is_some() && ssh_key.is_none(), ssh_key, repo_sets })
     }
 
     /// Output of git in `path`, `None` if it fails.
@@ -905,7 +948,7 @@ impl Hanko {
 
     /// `(scope, file, value)` of every setting that says who commits at `path`, by its key in lower case. One call for all: `hanko which` may run for every shell prompt.
     fn git_identity(&self, path: &Path) -> Result<HashMap<String, (String, String, String)>, String> {
-        let keys = r"^((user|author)\.(name|email)|user\.signingkey|core\.sshcommand)$";
+        let keys = r"^((user|author|committer)\.(name|email)|user\.signingkey|core\.sshcommand)$";
         let out = self.git_run(path, &["config", "--show-scope", "--show-origin", "-z", "--get-regexp", keys])?;
         // 1: none of them is set.
         if !out.success() && out.code != Some(1) {
@@ -945,14 +988,19 @@ impl Hanko {
                     return Err(e);
                 }
             };
-            let file = fsutil::resolve_target(&g.identity_file(&saved)?);
-            let file_existed = file.exists();
-            let mut file_backup = None;
+            // The original ~/.gitconfig and the user's identity file, to put back if a step fails.
+            let snapshot = match g.identity_file(&saved).and_then(|f| Snapshot::take(&[g.gitconfig(), f])) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = s.remove(&saved.id);
+                    return Err(unchanged(&e));
+                }
+            };
             let result = g.conflicts().and_then(|known| {
                 let (effect, keys) = (g.effect_of(condition)?, g.keys_of(condition)?);
                 let later = g.later_than(condition, &keys)?;
                 g.remove_native_section(condition)?;
-                self.apply_profile(&g, &saved, None, &known, &mut file_backup)?;
+                self.apply_profile(&g, &saved, None, &known, &mut None)?;
                 // What had an effect in the user's own rule must keep it.
                 if let Some(why) = g.held_up(&saved, &effect)? {
                     return Err(why);
@@ -965,15 +1013,12 @@ impl Hanko {
                 }
             });
             if let Err(e) = result {
-                // Roll back: original ~/.gitconfig, the user's identity file as it was, no new profile.
-                let _ = fs::copy(&backup, fsutil::resolve_target(&g.gitconfig()));
-                match &file_backup {
-                    Some(b) => drop(fs::copy(b, &file)),
-                    None if !file_existed => drop(fs::remove_file(&file)),
-                    None => {}
-                }
+                let restored = snapshot.restore();
                 let _ = s.remove(&saved.id);
-                return Err(unchanged(&e));
+                return Err(match restored {
+                    Ok(()) => unchanged(&e),
+                    Err(r) => with_note(&e, &format!("Could not undo the change: {r}")),
+                });
             }
             scope.write_map(&s.load()?)?;
             Ok(AdoptResult { profile: self.view(&g.block_entries()?, g.overriding()?.as_ref(), saved), backup: self.tilde(Some(backup)) })
@@ -1072,10 +1117,13 @@ impl Hanko {
                 format!("Could not check the global sign-in to {host}\nIt would still apply everywhere. The folder is not signed in, and nothing was changed. Please try again.{}{e}", forge::DETAILS)
             })?;
             if global.has_login() {
-                scope
+                let removed = scope
                     .global_logout(forge, &host, &profiles, Some(token))
                     .map_err(|e| format!("Could not remove the global sign-in to {host}\nThe folder is not signed in. If there are several global accounts, some may already be signed out.{}{e}", forge::DETAILS))?;
-                removed_global = global.accounts.iter().map(|a| format!("{}@{host}", a.login)).collect();
+                // glab also finds the token of another folder here.
+                if removed {
+                    removed_global = global.accounts.iter().map(|a| format!("{}@{host}", a.login)).collect();
+                }
             }
             let result = self.store_login(&p, forge, &host, &info, token, &profiles).map_err(|e| {
                 if removed_global.is_empty() {
@@ -1126,13 +1174,13 @@ impl Hanko {
     }
 
     /// Logs the folder out; a keychain entry another folder still uses stays.
-    pub fn logout(&self, profile_id: &str) -> Result<forge::AuthStatus, String> {
+    pub fn logout(&self, profile_id: &str) -> Result<FolderLogout, String> {
         self.locked(|| {
             let (p, _, _) = folder_cli(&self.store, profile_id)?;
             let profiles = self.store.load()?;
-            self.scope.folder_logout(&p, &profiles)?;
+            let warning = self.scope.folder_logout(&p, &profiles)?;
             self.scope.write_map(&profiles)?;
-            self.scope.folder_status(&p)
+            Ok(FolderLogout { status: self.scope.folder_status(&p)?, warning })
         })
     }
 

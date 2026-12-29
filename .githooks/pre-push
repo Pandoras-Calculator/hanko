@@ -1,18 +1,24 @@
 #!/bin/sh
 # Looks for secrets before they leave this Mac. CI does the same, but only once they are public.
 # And tests hanko with the real gh and glab, if its code changed: CI does not do that.
-# Turn it on once per clone: git config core.hooksPath .githooks
+# Turn it on once per clone, and again when this file changes:
+#   install -m 755 .githooks/pre-push .git/hooks/pre-push
+# A copy, not `core.hooksPath`: a branch of somebody else could bring its own hooks, and Git would run them at the checkout.
 for tool in betterleaks:betterleaks msb:microsandbox; do
   command -v "${tool%:*}" >/dev/null || { echo "${tool#*:} is missing: brew install ${tool#*:}" >&2; exit 1; }
 done
-bun run --silent secrets:files || exit 1
 changed=
 while read -r _ commit _ remote; do
   case "$commit" in *[!0]*) ;; *) continue ;; esac # a branch that gets deleted
-  bun run --silent secrets:history --revision "$commit" </dev/null || exit 1
+  betterleaks git . --revision "$commit" --ignore-file .betterleaksignore --redact --no-banner </dev/null || exit 1
   # A new branch, or a commit that is not here: compared with main.
   git cat-file -e "$remote^{commit}" 2>/dev/null || remote=$(git merge-base "$commit" origin/main) || changed=1
   git diff --quiet "$remote" "$commit" -- e2e crates Cargo.lock || changed=1
 done
-# The files as they are now, also if they are not committed.
+# The rest runs code of the files as they are now, also if they are not committed. Another branch can be somebody else's.
+if [ "$(git symbolic-ref --quiet --short HEAD)" != main ]; then
+  echo "Not on main, so nothing of this branch was run. If you trust it: bun run secrets:files${changed:+ && bun run e2e}" >&2
+  exit 0
+fi
+bun run --silent secrets:files </dev/null || exit 1
 if [ -n "$changed" ]; then bun run --silent e2e </dev/null || exit 1; fi

@@ -18,6 +18,7 @@ hanko which --json
   "folder": "work",
   "inactive": null,
   "name": "Mara Lind",
+  "repoSets": [],
   "source": "folder",
   "sshKey": null
 }
@@ -32,6 +33,9 @@ hanko status --offline --json | jq '.folders[].folder.name, .global.email'
 
 The values can come from somebody else's repo. hanko therefore takes control characters out and shows invisible ones as `<U+200B>`. `altered`
 lists the fields where that happened, for example `["email"]`. The same goes for `testRepo` of `hanko check`, without `altered`.
+
+`repoSets` lists the parts of the identity that the repo sets itself, for example `["user.name"]`. If Git uses an SSH command for which hanko
+cannot name the key, there is also `otherSshCommand: true`.
 
 ## Exit codes
 
@@ -64,28 +68,29 @@ fi
 ## What each command returns
 
 A **folder** has `id`, `name` (the short name), `directory`, `gitUserName`, `gitUserEmail`, `applied` (whether it is active), `exists`
-(`false` if the folder is gone or its name is spelled differently on the disk) and `profileFile` (the identity file). `sshKeyPath`, `forge`
+(`false` if the folder is gone or its name is spelled differently on the disk), `profileFile` (the identity file) and `behindLink` (the real folder if `directory` is a link, otherwise `null`). `sshKeyPath`, `forge`
 (`gitlab` or `github`), `forgeHost`, `configFile` (the identity file of an adopted folder) and `linked` (more folders with the same identity) are left out if they are not set.
 
 A **sign-in** has `forge`, `host`, `authenticated`, `refused` (the server no longer accepts the token), `user`, `accounts` and `lines`
 (what glab or gh says). If `accounts` is not empty but `authenticated` and `refused` are both `false`, the sign-in could not be checked, for
 example without a network or VPN.
 
-An **identity** has `name`, `email`, `sshKey`, `sshCommand` and `signingKey`, each `null` if not set.
+An **identity** has `name`, `email`, `sshKey`, `sshCommand` and `signingKey`, each `null` if not set. `sshKey` is also `null` if hanko cannot say
+for sure which key the command uses. Invisible characters are shown as `<U+200B>`.
 
 | Command | Result |
 |---|---|
-| `status` | `folders`, `global` (the default identity), `handmade` (your own rules), `unknown` (rules in hanko's block for folders this hanko does not know, for example from another Mac) and `shell` (state of the wrappers). Each entry of `folders` has `folder`, `auth` (the sign-in, `null` if not set up or not checked) and `authError` (an error as above if the check failed) |
+| `status` | `folders`, `global` (the default identity), `handmade` (your own rules), `unknown` (rules in hanko's block for folders this hanko does not know, for example from another Mac), `shell` (state of the wrappers), `security` (this version has a serious security problem, as far as hanko knows without asking) and `blocked` (the wrappers for gh and glab are blocked). Each entry of `folders` has `folder`, `auth` (the sign-in, `null` if not set up or not checked) and `authError` (an error as above if the check failed) |
 | `list` | A list of folders |
-| `which` | `name`, `email`, `sshKey`, `source`, `folder`, `inactive` (a folder here that is not active yet) and `altered`. If a rule in hanko's block applies whose folder this hanko does not know, there is also `unknown: true`, and `folder` is the path |
+| `which` | `name`, `email`, `sshKey`, `source`, `folder`, `inactive` (a folder here that is not active yet), `repoSets`, `otherSshCommand` and `altered`. If a rule in hanko's block applies whose folder this hanko does not know, there is also `unknown: true`, and `folder` is the path |
 | `add` | `folder`, `applied` (`null` with `--no-activate`), `publicKey` (`null` without `--new-key`, or if the existing key has no `.pub` file), `keyReused`, `login`, `loginError` (an error as above; the folder is set up anyway, and the exit code is `1`) and `warning` |
 | `edit`, `link <folder> <path>` | The folder, plus `warning`. With `edit --new-key` also `publicKey` and `keyReused`, as with `add` |
 | `activate` | `profileFile`, `backup`, `fileBackup` and `warning` |
-| `remove` | `restored` (your own rule is back) and `warning` |
+| `remove` | `restored` (your own rule is back), `backup` (a copy of the identity file if it had settings of your own, otherwise `null`) and `warning` |
 | `link` | A list of mate companions with `path`, `folder`, `suggested`, `linkedFrom`, `clear`, `registered` and `optedOut` |
 | `unlink` | `path` and `folder` |
 | `login` | `status` (the sign-in), `removedGlobal`, `warning` and `scopes` (the permissions of the token, `null` if the server does not name them) |
-| `logout` | The sign-in |
+| `logout` | The sign-in and `warning`, for example if a token stays in the keychain, or `null` |
 | `key` | `folder`, `path` and `publicKey` |
 | `check` | `overall`, `testRepo` and `checks`, each with `id` (`email`, `repos`, `ssh` or `cli`; `repos` is left out if the folder is not active or has no repo), `label`, `level` (`ok`, `skip`, `warn` or `fail`) and `message` |
 | `check --all` | `overall` and `folders`: for each folder what `check` prints, and its short name as `folder` |

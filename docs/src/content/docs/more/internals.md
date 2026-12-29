@@ -28,7 +28,7 @@ In the code, a folder you set up is called a `Profile`. That is where names such
 | `crates/hanko-core/src/companions.rs` | `hanko link`/`unlink` and the automatic assignment of mate companions |
 | `crates/hanko-core/src/instance.rs` | One window per data folder: the lock `app.lock`; a second start brings the window to the front through `app.sock` |
 | `crates/hanko-core/src/uninstall.rs` | Preview and removal for `hanko uninstall` |
-| `crates/hanko-core/src/update.rs` | Looks for a newer version (remembered in `update.json`), blocks the wrappers with the file `blocked` if this one is not safe, and upgrades through Homebrew |
+| `crates/hanko-core/src/update.rs` | Looks for a newer version (remembered in `update.json`; the wrappers start this once a day with the hidden `hanko shell look`), blocks the wrappers with the file `blocked` if this one is not safe, and upgrades through Homebrew |
 | `crates/hanko-core/src/paths.rs` | `~` expansion, finding programs (`/opt/homebrew/bin`, …) |
 | `crates/hanko-cli/src/lib.rs` | The `hanko` command (clap), with text or `--json` output |
 | `src-tauri/src/main.rs` | The `hanko` that ships: the command, with the window behind `hanko app` |
@@ -85,9 +85,9 @@ hanko used to be called git-identity-manager. It still recognizes the marker `# 
 ## What `hanko check` tests
 
 The test repo is the folder itself or the nearest repo in it, up to three levels deep. Repos in a folder inside it that has its own rule do not
-count, a repo that sets `user.email` itself only if there is no other, and a worktree only if there is no main repo. These run there:
+count, a repo that sets `user.email` itself only if there is no other, and worktrees come after the main repos. These run there:
 
-- `git config user.email` (also in every other repo of the folder)
+- `git config` for name, email and SSH command (also in every other repo of the folder)
 - `ssh -T git@<host>` with the folder's key (`BatchMode`, `StrictHostKeyChecking=yes`)
 - `glab auth status` or `gh auth status`
 
@@ -95,14 +95,14 @@ count, a repo that sets `user.email` itself only if there is no other, and a wor
 
 - hanko runs `glab auth login --hostname <host> --git-protocol ssh --stdin`. glab uses the keychain by default and has no `--use-keyring`
   option. It would store plain text only with `--insecure-storage`.
-- Given an invalid token, glab exits with code 0 and saves it anyway. hanko therefore [checks every token first](../security/#token-check).
+- Given an invalid token, glab exits with code 0 and saves it anyway. hanko therefore checks every token first.
   After signing in, it also makes sure that the token is not in the glab config as plain text.
 - On the first sign-in, glab makes that server the default as long as nothing is stored for gitlab.com.
 
 ## gh (tested with 2.107)
 
 - gh stores tokens in the keychain per server and account, plus the active account's token once more per server. All configurations read
-  that second entry, so hanko does not use it for folders.
+  that second entry, so hanko does not use it for folders. In a signed-in folder, the wrapper stops `gh auth token` for any other server.
 - Instead, every GitHub folder has its own entry (service `hanko-gh`, account = profile ID), written through `security -i`. The wrapper and
   the app pass it on as `GH_TOKEN`.
 - Only earlier versions used `gh auth login`. hanko cleans up those sign-ins when you sign in to the folder again.
@@ -113,19 +113,24 @@ count, a repo that sets `user.email` itself only if there is no other, and a wor
 
 ## Wrappers and sign-ins
 
-- A config folder is created only when you sign in. hanko does not ask glab or gh about folders without a sign-in.
+- A config folder is created only when you sign in, or when the glab wrapper starts in a folder. hanko does not ask glab or gh about folders without a sign-in.
 - For Git over https, `https/<folder id>` sets an empty `credential.helper`, which takes out all others, and then the wrapper. `https/folders`
   includes these files with the same rules as `~/.gitconfig`, and hanko's block includes `https/folders`. So signing in and out leaves
   `~/.gitconfig` alone. A file is there only while the folder is signed in and the wrappers are set up.
   hanko writes it when you sign in, or for older sign-ins as soon as `hanko` or the app sees that the folder is signed in.
   If the token can only read, the file has no `credential` section. It still tells the glab wrapper to leave out `GITLAB_TOKEN`.
   The same goes for a GitLab sign-in that the server has not confirmed yet. The file says so, and hanko asks again later.
+- After a push or fetch, Git gives the token back to its helpers. The wrappers answer that themselves and pass nothing on.
+- All folders share glab's keychain entries, and glab looks there for every server in its `config.yml`. If that file is missing, glab writes one
+  that names gitlab.com. So hanko and the wrapper write a small one first, and a server without an account in it stops the wrapper. `hanko`
+  removes such servers.
+- The awk programs that read the settings of glab and gh are in `cliscope.rs`. The wrappers and hanko's own calls use the same ones.
 - `folders.tsv` also has the server of each folder, on GitLab as `gitlab:<host>`. The glab wrapper compares the addresses for `glab api` with it.
   A folder without a server has `-`. If there is nothing, an older hanko wrote the list: in a signed-in folder, the wrapper then stops every
   whole address, and `hanko` (without a command) writes the list again.
 - `https/back.<host>` is for folders inside a signed-in one without a sign-in for that server. Its helper asks `git credential` from `/`,
   where no rule for a folder counts.
-- Outside your folders, the wrappers point to the empty config folder `cli/none`.
+- Outside your folders, the wrappers point to the config folder `cli/none`, which has no sign-in.
 - In worktrees, they find the main repo with `git rev-parse --absolute-git-dir`. If it is not in any folder, the current path counts.
 - They carry the version of hanko. `hanko` and the app renew older ones, and leave those of a newer version alone. Only `hanko shell install`
   and `hanko upgrade` let the `hanko` command lead to another copy, or the app if it leads nowhere.

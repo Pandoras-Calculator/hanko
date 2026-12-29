@@ -18,7 +18,6 @@ const moved = {
   "konzepte/glab-gh": "concepts/glab-gh",
   "konzepte/bestehende-regeln": "concepts/existing-rules",
   "konzepte/worktrees-companions": "concepts/worktrees-companions",
-  "mehr/sicherheit": "more/security",
   "mehr/entfernen": "more/uninstall",
   "mehr/entwicklung": "more/development",
   "mehr/interna": "more/internals",

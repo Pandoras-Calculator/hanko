@@ -12,7 +12,13 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 /// Account name of a login whose token glab has, but could not check (server down, token expired).
-const UNKNOWN: &str = "unknown";
+pub(crate) const UNKNOWN: &str = "unknown";
+
+/// Variables that would win over the folder's configuration: another token or server, or no https.
+pub(crate) const VARIABLES: [&str; 15] = [
+    "GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "GLAB_ENABLE_CI_AUTOLOGIN", "GITLAB_API_HOST", "API_PROTOCOL", "GLAB_API_PROTOCOL",
+    "SKIP_TLS_VERIFY", "GLAB_SKIP_TLS_VERIFY", "GLAB_PROXY", "CA_CERT", "GLAB_CA_CERT", "GITLAB_SUBFOLDER", "GLAB_CUSTOM_HEADERS", "GLAB_IS_OAUTH2",
+];
 
 /// A line of `glab auth status` without its mark (`x`, `✓`, `!`).
 fn unmarked(line: &str) -> &str {
@@ -26,7 +32,7 @@ fn unmarked(line: &str) -> &str {
 /// nothing, and the server's error text must not pass for glab's own words.
 fn no_token(host: &str, lines: &[String]) -> bool {
     let says = |text: &str| lines.iter().any(|l| unmarked(l).starts_with(text));
-    !says("Token found") && (says("No token found") || says(&format!("{host} has not been authenticated")))
+    !says("Token found") && (says("No token found") || says("no GitLab instances have been authenticated") || says(&format!("{host} has not been authenticated")))
 }
 
 pub fn parse_status(host: &str, exit_ok: bool, output: &str) -> AuthStatus {
@@ -56,12 +62,20 @@ pub fn parse_status(host: &str, exit_ok: bool, output: &str) -> AuthStatus {
 }
 
 pub fn status(cfg: &Cfg, host: &str) -> Result<AuthStatus, String> {
+    cfg.check(Forge::Gitlab, host)?;
     let glab = paths::resolve_bin("glab")?;
     let out = proc::run_env(&glab, &["auth", "status", "--hostname", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
     if out.timed_out {
         return Err("glab auth status timed out".into());
     }
     Ok(parse_status(host, out.success(), &out.combined()))
+}
+
+/// A sign-in that hanko does not ask glab about. `user`: from glab's file, empty if it names none.
+pub(crate) fn unchecked(host: &str, user: &str) -> AuthStatus {
+    let name = (!user.is_empty()).then(|| proc::short(user, 100));
+    let account = Account { login: name.clone().unwrap_or_else(|| UNKNOWN.into()), active: true, ok: false, shared: true, expires: false };
+    AuthStatus { forge: Forge::Gitlab, host: host.to_string(), authenticated: false, refused: false, user: name, accounts: vec![account], lines: vec![] }
 }
 
 /// `glab auth status` without `--hostname`: one block per configured host,
@@ -138,6 +152,18 @@ pub fn status_all(cfg: &Cfg) -> Result<Vec<AuthStatus>, String> {
 /// status check fails afterwards: the keychain entry may be another
 /// folder's too, and the token is known to be valid.
 pub fn login(cfg: &Cfg, host: &str, token: &str) -> Result<LoginResult, String> {
+    // A server that someone put there must not get the new token. The folder's old entry is replaced anyway.
+    if cfg.check(Forge::Gitlab, host).is_err() {
+        let before: Vec<_> = config_files(cfg).into_iter().filter_map(|f| std::fs::read(&f).ok().map(|text| (f, text))).collect();
+        forget(cfg, host)?;
+        if let Err(e) = cfg.check(Forge::Gitlab, host) {
+            // The setting is outside the entry, which was not to blame.
+            for (file, text) in before {
+                crate::fsutil::write_atomic(&file, &text)?;
+            }
+            return Err(e);
+        }
+    }
     let out = forge::run_login(
         "glab",
         &["auth", "login", "--hostname", host, "--git-protocol", "ssh", "--stdin"],
@@ -194,7 +220,7 @@ fn required_permissions(text: &str) -> Option<String> {
     Some(text[at..at + end].trim()).filter(ok).map(str::to_string)
 }
 
-fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
+pub(crate) fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
     let mut files = vec![];
     if let Cfg::Folder(dir) = cfg {
         return vec![dir.join("config.yml")];
@@ -203,10 +229,12 @@ fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
         files.push(home.join(".config/glab-cli/config.yml"));
         files.push(home.join("Library/Application Support/glab-cli/config.yml"));
     }
+    files.extend(std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|d| d.is_absolute()).map(|d| d.join("glab-cli/config.yml")));
     files
 }
 
 fn config_value(cfg: &Cfg, host: &str, key: &str) -> Result<String, String> {
+    cfg.check(Forge::Gitlab, host)?;
     let glab = paths::resolve_bin("glab")?;
     let mut out = proc::run_env(&glab, &["config", "get", key, "--host", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
     let value = out.stdout.trim().to_string();
@@ -232,6 +260,7 @@ pub fn is_oauth(cfg: &Cfg, host: &str) -> Result<bool, String> {
 }
 
 pub fn logout(cfg: &Cfg, host: &str) -> Result<AuthStatus, String> {
+    cfg.check(Forge::Gitlab, host)?;
     let glab = paths::resolve_bin("glab")?;
     let out = proc::run_env(&glab, &["auth", "logout", "--hostname", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
     if !out.success() {

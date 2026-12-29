@@ -325,6 +325,8 @@ export function NewFolder(props: { from?: Rule; defaultName?: string | null; glo
                         aria-checked={forge === f}
                         tabIndex={forge === f ? 0 : -1}
                         onClick={() => {
+                          // A token typed for one server must never go to another one.
+                          if (f !== forge && tokenRef.current) tokenRef.current.value = "";
                           setForge(f);
                           setHost(f === "github" ? "github.com" : "");
                           setReuse("");

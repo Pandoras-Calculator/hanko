@@ -34,14 +34,14 @@ export const forgeInfo: Record<Forge, { label: string; cli: string; hostPlacehol
   },
 };
 
-export type ProfileView = Profile & { applied: boolean; exists: boolean; profileFile: string };
+export type ProfileView = Profile & { applied: boolean; exists: boolean; profileFile: string; /** The real folder, if `directory` leads there through a link: Git goes by that one. */ behindLink: string | null };
 
 /** `warning`: something on the side failed, e.g. the old login could not be removed. */
 export type SaveResult = ProfileView & { warning: string | null };
 /** `publicKey` is null if a key that was there already has no .pub file. */
 export type NewKeyResult = SaveResult & { publicKey: string | null; keyReused: boolean };
-/** `restored`: the folder went back to the user's own rule in ~/.gitconfig. */
-export type DeleteResult = { restored: boolean; warning: string | null };
+/** `restored`: the folder went back to the user's own rule in ~/.gitconfig. `backup`: its identity file had settings of the user. */
+export type DeleteResult = { restored: boolean; backup: string | null; warning: string | null };
 /** What hanko did with mate companions by itself (see `sync_companions`). */
 export type CompanionSync = {
   assigned: { path: string; folder: string }[];
@@ -96,6 +96,8 @@ export type AuthStatus = {
 export type LoginResult = { status: AuthStatus; warning: string | null; scopes: string[] | null };
 /** e.g. ["timosg@github.com"]: global logins removed before the folder login. */
 export type FolderLogin = LoginResult & { removedGlobal: string[] };
+/** `warning`: a token stayed in the keychain because glab may still use it. */
+export type FolderLogout = AuthStatus & { warning: string | null };
 /** Where a reused login comes from: a folder, or (`null`) glab/gh's global login. */
 export type LoginSource = { profileId: string | null; user: string | null };
 /** `expires`: glab/gh keep renewing it (browser login), so it cannot be reused. */
@@ -108,6 +110,8 @@ export type UninstallPlan = {
   /** [folder, file]: set up by hand before hanko, the rule goes back. */
   restoreRules: [string, string][];
   managedFiles: string[];
+  /** Those with settings of the user in them: hanko makes a backup before it deletes them. */
+  ownSettings: string[];
   shellBlock: boolean;
   wrapper: boolean;
   logins: { folder: string; cli: string; host: string }[];
@@ -167,7 +171,7 @@ export const api = {
   reusableLogins: () => invoke<ReusableLogin[]>("reusable_logins"),
   /** Like `authLogin` with the token of an existing login, which stays as it is. */
   authLoginFrom: (profileId: string, source: LoginSource) => invoke<FolderLogin>("auth_login_from", { profileId, source }),
-  authLogout: (profileId: string) => invoke<AuthStatus>("auth_logout", { profileId }),
+  authLogout: (profileId: string) => invoke<FolderLogout>("auth_logout", { profileId }),
   openTokenPage: (forge: Forge, host: string) => invoke<void>("open_token_page", { forge, host }),
   runChecks: (profileId: string) => invoke<CheckReport>("run_checks", { profileId }),
   gitOverview: () => invoke<GitOverview>("git_overview"),

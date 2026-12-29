@@ -5,7 +5,7 @@ use hanko_core::companions::CompanionSync;
 use hanko_core::forge::{self, Forge};
 use hanko_core::instance::Instance;
 use hanko_core::setup::{NewKeyResult, NewLogin, SetUp, SetUpError, SetUpResult, Step};
-use hanko_core::{checks, cliscope, native, paths, profiles::Profile, reuse, ssh, uninstall, update, AdoptResult, ApplyResult, DeleteResult, FolderLogin, Hanko, ProfileView, SaveResult};
+use hanko_core::{checks, cliscope, native, paths, profiles::Profile, reuse, ssh, uninstall, update, AdoptResult, ApplyResult, DeleteResult, FolderLogin, FolderLogout, Hanko, ProfileView, SaveResult};
 use tauri::ipc::Channel;
 use tauri::Manager;
 
@@ -56,7 +56,15 @@ async fn sync_companions(app: tauri::AppHandle) -> Result<CompanionSync, String>
 
 #[tauri::command]
 async fn apply_git_config(app: tauri::AppHandle, profile_id: String) -> Result<ApplyResult, String> {
-    blocking(app, move |h| h.apply(&profile_id)).await
+    blocking(app, move |h| {
+        let mut result = h.apply(&profile_id)?;
+        // The window then says that commits use this email.
+        if let Some(own) = h.profile(&profile_id).ok().and_then(|p| h.own_emails(&p)) {
+            result.warning = Some(result.warning.map_or(own.clone(), |w| format!("{w}\n{own}")));
+        }
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -205,7 +213,7 @@ async fn auth_login_from(app: tauri::AppHandle, profile_id: String, source: reus
 }
 
 #[tauri::command]
-async fn auth_logout(app: tauri::AppHandle, profile_id: String) -> Result<forge::AuthStatus, String> {
+async fn auth_logout(app: tauri::AppHandle, profile_id: String) -> Result<FolderLogout, String> {
     blocking(app, move |h| h.logout(&profile_id)).await
 }
 

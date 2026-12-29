@@ -1,5 +1,6 @@
 //! Profile model, validation and the JSON store (no secrets in here).
 
+use crate::cliscope;
 use crate::forge::Forge;
 use crate::paths;
 use crate::proc::is_invisible;
@@ -231,7 +232,9 @@ fn normalize_dir(dir: &str, home: &Path) -> Result<String, String> {
 
 /// Validates and normalises a profile in place.
 pub fn normalize(mut p: Profile, home: &Path) -> Result<Profile, String> {
-    if !p.id.is_empty() && !is_valid_id(&p.id) {
+    // hanko's own names in the same directories. The file system of most Macs ignores case.
+    let reserved = [cliscope::NONE, cliscope::HTTPS_FOLDERS].iter().any(|n| p.id.eq_ignore_ascii_case(n));
+    if !p.id.is_empty() && (!is_valid_id(&p.id) || reserved) {
         return Err(format!("Invalid profile ID {:?}", p.id));
     }
     p.name = p.name.trim().to_string();
@@ -460,6 +463,15 @@ mod tests {
         assert_eq!(key("~/.ssh/my key"), "SSH key: hanko cannot use a path with a space\nPlease rename or move the file.");
         assert_eq!(key("~/.ssh/"), "SSH key: ~/.ssh/ is a folder, not a file");
         assert_eq!(key("id_work"), "SSH key: must be an absolute path or ~/…");
+    }
+
+    #[test]
+    fn rejects_ids_that_hanko_uses_itself() {
+        let with_id = |id: &str| normalize(Profile { id: id.into(), ..sample() }, Path::new("/Users/me"));
+        for id in ["none", "None", "folders", "FOLDERS", "../x"] {
+            assert!(with_id(id).unwrap_err().starts_with("Invalid profile ID"), "{id}");
+        }
+        assert!(with_id("3f0c2a52-5d0b-4a53-9a55-0d2b8f1c7e11").is_ok());
     }
 
     #[test]

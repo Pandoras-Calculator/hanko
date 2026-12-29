@@ -1,0 +1,3 @@
+[install]
+# No package may run a script when it is installed. None needs one, and CI does the same.
+ignoreScripts = true

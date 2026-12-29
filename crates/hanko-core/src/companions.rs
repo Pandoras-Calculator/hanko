@@ -144,6 +144,16 @@ pub(crate) fn own_git_dir(dir: &Path) -> Option<PathBuf> {
     git_dir_of(dir).filter(|g| fs::canonicalize(dir).is_ok_and(|d| g.starts_with(d)))
 }
 
+/// The git folder with the settings of the repo: for a worktree, that of its main repo.
+pub(crate) fn common_git_dir(dir: &Path) -> Option<PathBuf> {
+    let git = git_dir_of(dir)?;
+    let file = git.join("commondir");
+    if fs::symlink_metadata(&file).is_err() {
+        return Some(git);
+    }
+    fs::canonicalize(git.join(fsutil::read_untrusted(&file)?.trim_end_matches(['\r', '\n']))).ok()
+}
+
 pub(crate) fn server_of(repo: &Path) -> Option<String> {
     server_in(&fsutil::read_untrusted(&own_git_dir(repo)?.join("config"))?)
 }
@@ -163,7 +173,10 @@ fn set_up_for(views: &[ProfileView], companion: &Path) -> Vec<String> {
 /// The first symlink on the way to `path` that is not the system's (`/tmp`, `/var`) or part of `home`.
 fn symlink_in(path: &Path, home: &Path) -> Option<PathBuf> {
     // By components: with a trailing `/` the system would follow the last link.
-    let abs: PathBuf = std::path::absolute(path).ok()?.components().collect();
+    // The shell knows how the user got here. The system only names the real folder, without the links.
+    let here = std::env::var_os("PWD").map(PathBuf::from).filter(|p| p.is_absolute() && fsutil::is_one_file(p, Path::new(".")));
+    let abs = here.filter(|_| path.is_relative()).map_or_else(|| std::path::absolute(path).ok(), |p| Some(p.join(path)))?;
+    let abs: PathBuf = abs.components().collect();
     let trusted: Vec<&Path> = home.ancestors().collect();
     let mut on_the_way: Vec<&Path> = abs.ancestors().filter(|a| a.components().count() > 2 && !trusted.contains(a)).collect();
     on_the_way.reverse();
@@ -227,10 +240,12 @@ impl Hanko {
         format!("{}/", paths::contract_tilde_with(&real.to_string_lossy(), &home))
     }
 
-    /// Companions in mate's own list that are there, as real paths.
-    fn registered_companions(&self) -> Vec<PathBuf> {
+    /// Companions in mate's own list that are there, as real paths. `direct`: not those behind a link, which may have come with
+    /// a repo and lead to any other folder. hanko only gives such a folder an identity if the user asks for it.
+    fn registered_companions(&self, direct: bool) -> Vec<PathBuf> {
         let yaml = fs::read_to_string(self.home.join(".mate/config.yaml")).unwrap_or_default();
-        mate_registry(&yaml).iter().filter_map(|p| self.normalize_dir(Path::new(p))).filter(|p| own_git_dir(p).is_some()).collect()
+        let is_direct = |p: &&String| paths::expand_tilde_with(p, &self.home).is_ok_and(|p| symlink_in(&p, &self.home).is_none());
+        mate_registry(&yaml).iter().filter(|p| !direct || is_direct(p)).filter_map(|p| self.normalize_dir(Path::new(p))).filter(|p| own_git_dir(p).is_some()).collect()
     }
 
     fn survey(&self, views: &[ProfileView]) -> Survey {
@@ -272,7 +287,7 @@ impl Hanko {
     pub fn companions(&self) -> Result<Vec<Companion>, String> {
         let views = self.profiles()?;
         let state = self.locked(|| self.companion_state())?;
-        let registered = self.registered_companions();
+        let registered = self.registered_companions(false);
         let survey = self.survey(&views);
         let mut found = survey.links.clone();
         for r in &registered {
@@ -343,7 +358,7 @@ impl Hanko {
     /// user's own links. One failure does not stop the others.
     pub fn sync_companions(&self) -> Result<CompanionSync, String> {
         let mut report = CompanionSync::default();
-        let registered = self.registered_companions();
+        let registered = self.registered_companions(true);
         let state = self.locked(|| self.companion_state())?;
         if registered.is_empty() && state.auto.is_empty() {
             return Ok(report);
@@ -361,7 +376,7 @@ impl Hanko {
                 && !self.is_registered(&real)
                 && let Err(error) = self.unassign(dir)
             {
-                report.failed.push(Failed { path: dir.to_string(), error });
+                report.failed.push(Failed { path: proc::one_line(dir), error });
             }
         }
         let open: Vec<&PathBuf> = registered.iter().filter(|r| !state.opted_out.contains(&self.stored_dir(r)) && self.containing(&views, r).is_empty()).collect();
@@ -385,7 +400,7 @@ impl Hanko {
             match (self.unassign(dir), target) {
                 (Err(error), _) => {
                     checked = false;
-                    report.failed.push(Failed { path: dir.to_string(), error });
+                    report.failed.push(Failed { path: proc::one_line(dir), error });
                 }
                 (Ok(()), Some(v)) => plan.push((v, real)),
                 (Ok(()), None) => report.released.push(Released { path: dir.to_string(), candidates: fits }),
@@ -398,7 +413,7 @@ impl Hanko {
                 match self.has_own_rule(real) {
                     Ok(true) => {}
                     Ok(false) => plan.push((v, real.clone())),
-                    Err(error) => report.failed.push(Failed { path: self.stored_dir(real), error }),
+                    Err(error) => report.failed.push(Failed { path: proc::one_line(&self.stored_dir(real)), error }),
                 }
             }
         }
@@ -413,7 +428,7 @@ impl Hanko {
             for real in &reals {
                 match self.assign(&v.profile.id, std::slice::from_ref(real)) {
                     Ok(paths) => report.assigned.extend(done(paths)),
-                    Err(error) => report.failed.push(Failed { path: self.stored_dir(real), error }),
+                    Err(error) => report.failed.push(Failed { path: proc::one_line(&self.stored_dir(real)), error }),
                 }
             }
         }
@@ -529,6 +544,10 @@ impl Hanko {
             let root = if git.ends_with(".git") { git.parent().unwrap_or(&git) } else { &git };
             let note = format!("{dir} is inside the repo {}\nCommits in this repo keep their current identity. To change it, link the whole repo.", proc::one_line(&self.stored_dir(root)));
             result.warning = Some(result.warning.map_or(note.clone(), |w| format!("{w}\n{note}")));
+        } else if result.profile.applied
+            && let Some(own) = self.own_emails(&result.profile.profile)
+        {
+            result.warning = Some(result.warning.map_or(own.clone(), |w| format!("{w}\n{own}")));
         }
         Ok(result)
     }
@@ -536,13 +555,13 @@ impl Hanko {
     /// Undoes a link. For a companion this also keeps hanko from assigning it again, even if it
     /// has no folder right now. Works for a folder that no longer exists on disk, too.
     pub fn unlink(&self, path: &Path) -> Result<Unlinked, String> {
-        let real = self.normalize_dir(path).ok_or_else(|| format!("Not a folder: {}", path.display()))?;
+        let real = self.normalize_dir(path).ok_or_else(|| format!("Not a folder: {}", proc::one_line(&path.to_string_lossy())))?;
         let dir = self.stored_dir(&real);
         self.locked(|| {
             let from: Option<Profile> = self.store.load()?.into_iter().find(|p| p.linked.iter().any(|d| self.is_same_dir(&real, d)));
             let companion = self.is_registered(&real) || self.companion_state()?.auto.contains(&dir);
             if from.is_none() && !companion {
-                return Err(format!("{dir} is not linked to any folder"));
+                return Err(format!("{} is not linked to any folder", proc::one_line(&dir)));
             }
             let folder = from.as_ref().map(|p| p.name.clone());
             if let Some(mut p) = from {

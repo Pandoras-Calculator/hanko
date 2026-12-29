@@ -76,7 +76,7 @@ In a new temporary folder:
 ```sh
 gh release view v<version>         # text and three files: two archives and hanko.rb
 gh release download v<version>
-for f in hanko-*.tar.gz; do gh attestation verify "$f" --repo Pandoras-Calculator/hanko; done
+for f in hanko-*.tar.gz hanko.rb; do gh attestation verify "$f" --repo Pandoras-Calculator/hanko; done
 shasum -a 256 hanko-*.tar.gz       # both must be in hanko.rb
 ```
 

@@ -25,8 +25,8 @@
 use crate::forge::{self, AuthStatus, Cfg, Forge};
 use crate::gitconfig::GitConfigPaths;
 use crate::profiles::{self, Profile};
-use crate::update::{Version, BLOCKED};
-use crate::{fsutil, gh, gitconfig, glab, keychain, paths};
+use crate::update::{self, Version, BLOCKED};
+use crate::{fsutil, gh, gitconfig, glab, keychain, paths, proc};
 use serde::Serialize;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 pub const BEGIN: &str = "# >>> hanko >>>";
 pub const END: &str = "# <<< hanko <<<";
-const NONE: &str = "none";
+pub(crate) const NONE: &str = "none";
 /// In `folders.tsv`, for a folder without a server. In legacy lists, an empty field can also mean
 /// a GitLab server, so the glab wrapper cannot tell which server to use.
 const NO_SERVER: &str = "-";
@@ -164,7 +164,51 @@ impl CliScope {
     pub fn ensure_folder_cfg(&self, profile_id: &str, forge: Forge) -> Result<Cfg, String> {
         let dir = self.folder_dir(profile_id, forge)?;
         ensure_private_dir(&dir)?;
+        if forge == Forge::Gitlab {
+            start_glab_config(&dir)?;
+        }
         Ok(Cfg::Folder(dir))
+    }
+
+    /// The folder's own glab file names an account for its server, or hanko has noted the sign-in.
+    fn is_signed_in_to_glab(&self, p: &Profile, host: &str) -> bool {
+        self.https_file(&p.id).is_file() || self.folder_dir(&p.id, Forge::Gitlab).is_ok_and(|d| has_glab_account(&d.join("config.yml"), host))
+    }
+
+    /// Servers without a sign-in in the glab files of the folders, as `(file, server)`. glab would use the token of another folder for them.
+    fn stray_servers(&self, profiles: &[Profile]) -> Vec<(PathBuf, String)> {
+        let mut out = vec![];
+        for p in profiles.iter().map(Some).chain([None]) {
+            let Ok(dir) = self.folder_dir(p.map_or(NONE, |p| &p.id), Forge::Gitlab) else { continue };
+            let file = dir.join("config.yml");
+            let host = p.filter(|p| p.forge == Some(Forge::Gitlab)).and_then(|p| p.forge_host.as_deref());
+            let noted = if p.is_some_and(|p| host.is_some() && self.https_file(&p.id).is_file()) { "1" } else { "" };
+            let vars = [("host", host.unwrap_or_default()), ("noted", noted), ("outside", if p.is_none() { "1" } else { "" })];
+            let found = if file.is_file() { awk(GLAB_SETTINGS, &vars, &file).unwrap_or_default() } else { continue };
+            if let Some(server) = found.trim_end().strip_prefix("entry ") {
+                out.push((file, server.to_string()));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn has_stray_servers(&self, profiles: &[Profile]) -> bool {
+        !self.stray_servers(profiles).is_empty()
+    }
+
+    /// Takes them out. glab up to hanko 0.7.0 wrote gitlab.com into the file of every folder.
+    fn drop_stray_servers(&self, profiles: &[Profile]) -> Result<(), String> {
+        // One per file and round.
+        for _ in 0..20 {
+            let stray = self.stray_servers(profiles);
+            if stray.is_empty() {
+                break;
+            }
+            for (file, server) in stray {
+                forge::forget_host(&[file], Some("hosts"), &server)?;
+            }
+        }
+        Ok(())
     }
 
     /// The folder has its own glab/gh config directory.
@@ -204,7 +248,55 @@ impl CliScope {
         if !self.has_folder_cfg(&p.id, forge) {
             return Ok(AuthStatus::logged_out(forge, host));
         }
+        if forge == Forge::Gitlab && !self.is_signed_in_to_glab(p, host) {
+            return Ok(AuthStatus::logged_out(forge, host));
+        }
         forge::status(&self.folder_cfg(&p.id, forge)?, forge, host)
+    }
+
+    /// [`CliScope::folder_status`] of a folder that must not hold up another one: if hanko does not start glab or gh because of its
+    /// settings, its files say who is signed in.
+    fn other_status(&self, p: &Profile, forge: Forge, host: &str) -> Result<AuthStatus, String> {
+        if !self.has_folder_cfg(&p.id, forge) || self.folder_cfg(&p.id, forge)?.check(forge, host).is_ok() {
+            return self.folder_status(p);
+        }
+        match forge {
+            Forge::Gitlab if self.is_signed_in_to_glab(p, host) => {
+                let user = awk(GLAB_USER, &[("host", host)], &self.folder_dir(&p.id, forge)?.join("config.yml")).unwrap_or_default();
+                Ok(glab::unchecked(host, user.trim()))
+            }
+            Forge::Gitlab => Ok(AuthStatus::logged_out(forge, host)),
+            // It has a token of its own and none that others share.
+            Forge::Github if keychain::exists(&p.id)? => Ok(AuthStatus::logged_out(forge, host)),
+            Forge::Github => self.folder_status(p),
+        }
+    }
+
+    /// Takes settings out that keep hanko from starting glab or gh, for a folder that is being signed out. Its files go
+    /// anyway, but glab and gh have to start once more to delete the token.
+    fn drop_settings(&self, p: &Profile, forge: Forge, host: &str) -> Result<(), String> {
+        let dir = self.folder_dir(&p.id, forge)?;
+        if check_settings(&dir, forge, host).is_ok() {
+            return Ok(());
+        }
+        if forge == Forge::Gitlab {
+            // With `use_keyring`, glab deletes the token from the keychain in every case, also where `CI` is set.
+            let text = format!("git_protocol: ssh\nhosts:\n    {host}:\n        user: {}\n        use_keyring: \"true\"\n", glab::UNKNOWN);
+            return fsutil::write_atomic(&dir.join("config.yml"), text.as_bytes());
+        }
+        for file in ["config.yml", "hosts.yml"].map(|f| dir.join(f)) {
+            let Ok(text) = fs::read_to_string(&file) else { continue };
+            let leads_elsewhere = |l: &str| l.split_once(':').is_some_and(|(key, _)| matches!(key.trim().trim_matches(['"', '\'']), "api_host" | "http_unix_socket"));
+            let kept: String = text.lines().filter(|l| !leads_elsewhere(l)).map(|l| format!("{l}\n")).collect();
+            if kept != text {
+                fsutil::write_atomic(&file, kept.as_bytes())?;
+            }
+        }
+        // Written in a way that hanko cannot read. No account is in this file.
+        if check_settings(&dir, forge, host).is_err() {
+            fsutil::write_atomic(&dir.join("config.yml"), b"git_protocol: ssh\n")?;
+        }
+        Ok(())
     }
 
     /// Logins of all other folders on `forge`/`host` (not `except`), plus
@@ -216,13 +308,40 @@ impl CliScope {
             if Some(o.id.as_str()) == except || o.forge != Some(forge) || o.forge_host.as_deref() != Some(host) {
                 continue;
             }
-            let st = self.folder_status(o).map_err(|e| format!("Could not check the sign-in of “{}”: {e}", o.name))?;
+            let st = self.other_status(o, forge, host).map_err(|e| format!("Could not check the sign-in of “{}”: {e}", o.name))?;
             out.push((format!("“{}”", o.name), st));
         }
-        if global {
-            out.push(("the global sign-in".into(), forge::status(&Cfg::Global, forge, host)?));
+        // glab finds the token of a folder for its global configuration, too: only an account there counts.
+        // If its file may be in a place that hanko does not know, the token stays.
+        if global && (forge != Forge::Gitlab || has_global_glab_account(host) || self.has_unknown_config_dir()) {
+            out.push((GLOBAL_SIGN_IN.into(), forge::status(&Cfg::Global, forge, host)?));
         }
         Ok(out)
+    }
+
+    /// The shell files name a folder for configurations that this process does not know, such as the app when the Dock started it.
+    /// Reads them only: a shell must not start under the lock.
+    fn has_unknown_config_dir(&self) -> bool {
+        let usual = ["$HOME/.config", "${HOME}/.config", "~/.config"];
+        let tidy = |v: &str| v.trim_matches(['"', '\'']).trim_end_matches('/').to_string();
+        let elsewhere = |l: &str| {
+            let l = l.trim_start();
+            if l.starts_with('#') {
+                return false;
+            }
+            // `XDG_CONFIG_HOME=…`, or `: "${XDG_CONFIG_HOME:=…}"`, which only sets it if nothing else did.
+            let assigned = l.split_once("XDG_CONFIG_HOME=").map(|(_, v)| (v, false));
+            let Some((value, in_braces)) = assigned.or_else(|| l.split_once("${XDG_CONFIG_HOME:=").map(|(_, v)| (v, true))) else { return false };
+            let mut v = tidy(value.split([';', ' ', '\t']).next().unwrap_or(""));
+            if in_braces {
+                v = tidy(v.strip_suffix('}').unwrap_or(&v));
+            } else if let Some(default) = ["${XDG_CONFIG_HOME:-", "${XDG_CONFIG_HOME:="].iter().find_map(|p| v.strip_prefix(p)).and_then(|d| d.strip_suffix('}')) {
+                v = tidy(default);
+            }
+            !v.is_empty() && !usual.contains(&v.as_str()) && Path::new(&v) != self.home.join(".config")
+        };
+        std::env::var_os("XDG_CONFIG_HOME").is_none()
+            && SHELL_FILES.iter().chain(&BASH_FILES).filter_map(|f| fs::read_to_string(self.home.join(f)).ok()).any(|text| text.lines().any(elsewhere))
     }
 
     /// Folders on `host` already logged in with an account other than `login`.
@@ -244,6 +363,7 @@ impl CliScope {
     pub fn write_map(&self, profiles: &[Profile]) -> Result<(), String> {
         fs::create_dir_all(&self.base).map_err(|e| format!("Could not create {}: {e}", self.base.display()))?;
         fsutil::write_atomic(&self.map_file(), render_map(profiles, &self.home).as_bytes())?;
+        self.drop_stray_servers(profiles)?;
         self.write_https_folders(profiles)
     }
 
@@ -405,7 +525,7 @@ impl CliScope {
         }
         // Outside all folders: empty configs, i.e. not logged in.
         for forge in [Forge::Github, Forge::Gitlab] {
-            ensure_private_dir(&self.base.join("cli").join(NONE).join(forge.cli()))?;
+            self.ensure_folder_cfg(NONE, forge)?;
         }
         Ok(())
     }
@@ -475,12 +595,7 @@ impl CliScope {
     pub fn uninstall(&self) -> Result<WrapperChange, String> {
         let mut errors = vec![];
         // Before the wrappers go: git would start them in vain.
-        let https = self.base.join(HTTPS);
-        if https.is_dir()
-            && let Err(e) = fs::remove_dir_all(&https)
-        {
-            errors.push(format!("Could not delete {}: {e}", https.display()));
-        }
+        errors.extend(self.remove_own(&self.base.join(HTTPS), is_own_https_entry));
         let mut backups = vec![];
         errors.extend(self.edit_shell_files(None, &mut backups));
         errors.extend(self.remove_links());
@@ -563,12 +678,16 @@ impl CliScope {
     /// come from `HANKO_DATA_DIR` (with `~` it would be the user's own `~/bin`).
     /// Returns what could not be deleted.
     fn remove_wrappers(&self) -> Vec<String> {
-        let bin = self.bin_dir();
-        let Ok(entries) = fs::read_dir(&bin) else { return vec![] };
-        let mut errors: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| is_own_bin_entry(p)).filter_map(|p| delete(&p).err()).collect();
+        self.remove_own(&self.bin_dir(), is_own_bin_entry)
+    }
+
+    /// Deletes what `is_own` in `dir`, and `dir` itself if nothing else is in it. Returns what could not be deleted.
+    fn remove_own(&self, dir: &Path, is_own: fn(&Path) -> bool) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(dir) else { return vec![] };
+        let mut errors: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| is_own(p)).filter_map(|p| delete(&p).err()).collect();
         // Only an empty folder goes; anything else in there is not hanko's.
-        match fs::remove_dir(&bin) {
-            Err(e) if e.kind() != std::io::ErrorKind::DirectoryNotEmpty => errors.push(format!("Could not delete {}: {e}", bin.display())),
+        match fs::remove_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::DirectoryNotEmpty => errors.push(format!("Could not delete {}: {e}", dir.display())),
             _ => {}
         }
         errors
@@ -633,10 +752,12 @@ impl CliScope {
 
     /// Logs a folder out and deletes its config directory. Keychain entries
     /// another folder or the global config still uses stay (see `release`).
-    pub fn folder_logout(&self, p: &Profile, profiles: &[Profile]) -> Result<(), String> {
-        let (Some(forge), Some(host)) = (p.forge, p.forge_host.as_deref()) else { return Ok(()) };
+    /// Returns what to tell the user if a token stays only because hanko cannot tell whether it is still used.
+    pub fn folder_logout(&self, p: &Profile, profiles: &[Profile]) -> Result<Option<String>, String> {
+        let (Some(forge), Some(host)) = (p.forge, p.forge_host.as_deref()) else { return Ok(None) };
+        let mut kept = None;
         if self.has_folder_cfg(&p.id, forge) {
-            self.release_shared(p, forge, host, profiles)?;
+            kept = self.release_shared(p, forge, host, profiles)?;
             let dir = self.folder_dir(&p.id, forge)?;
             fs::remove_dir_all(&dir).map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
         }
@@ -644,35 +765,49 @@ impl CliScope {
         if forge == Forge::Github {
             keychain::delete(&p.id)?;
         }
-        self.remove_https(&p.id)
+        self.remove_https(&p.id)?;
+        Ok(kept)
     }
 
     /// `folder_logout` for a folder that goes away or changes its server, so there is no second
     /// try: hanko's own token is deleted even if glab/gh fail (e.g. no longer installed).
-    pub fn folder_purge(&self, p: &Profile, profiles: &[Profile]) -> Result<(), String> {
+    pub fn folder_purge(&self, p: &Profile, profiles: &[Profile]) -> Result<Option<String>, String> {
         let logout = self.folder_logout(p, profiles);
         self.remove_https(&p.id)?;
-        if logout.is_err() && p.forge == Some(Forge::Github) {
-            keychain::delete(&p.id).map_err(|e| format!("{}\n{e}", logout.as_ref().unwrap_err()))?;
+        let e = match logout {
+            Ok(kept) => return Ok(kept),
+            Err(e) => e,
+        };
+        if p.forge == Some(Forge::Github) {
+            keychain::delete(&p.id).map_err(|more| format!("{e}\n{more}"))?;
         }
-        logout
+        Err(e)
     }
 
     /// Takes the folder's config off glab/gh's shared keychain entries: deletes
     /// those nobody else uses and makes the config forget the server.
     /// For GitHub folders these are older logins (before the folder's own token).
-    pub fn release_shared(&self, p: &Profile, forge: Forge, host: &str, profiles: &[Profile]) -> Result<(), String> {
+    /// Returns the same as [`CliScope::folder_logout`].
+    pub fn release_shared(&self, p: &Profile, forge: Forge, host: &str, profiles: &[Profile]) -> Result<Option<String>, String> {
         if !self.has_folder_cfg(&p.id, forge) {
-            return Ok(());
+            return Ok(None);
         }
+        self.drop_settings(p, forge, host)?;
         let cfg = self.folder_cfg(&p.id, forge)?;
         // Without the folder's own token: only what glab/gh have stored.
         let own = forge::status(&cfg, forge, host)?;
         if !own.has_login() {
-            return Ok(());
+            return Ok(None);
         }
-        let others: Vec<AuthStatus> = self.other_logins(forge, host, Some(&p.id), profiles, true)?.into_iter().map(|(_, s)| s).collect();
-        match release(forge, &own, &others) {
+        let others = self.other_logins(forge, host, Some(&p.id), profiles, true)?;
+        // Nobody is known to use the token, but glab may have a file that hanko does not see from here.
+        let unsure = forge == Forge::Gitlab && !others.iter().any(|(who, s)| who != GLOBAL_SIGN_IN && s.has_login()) && !has_global_glab_account(host);
+        let others: Vec<AuthStatus> = others.into_iter().map(|(_, s)| s).collect();
+        let release = release(forge, &own, &others);
+        let kept = (unsure && release == Release::Keep).then(|| {
+            format!("The token for {host} is still in the macOS keychain: your shell files set XDG_CONFIG_HOME, so glab may have a global sign-in there that uses it\nIf you do not need it, run this in the terminal: hanko global logout gitlab {host}")
+        });
+        match release {
             Release::Keep if forge == Forge::Gitlab => glab::forget(&cfg, host),
             Release::Keep => gh::forget(&cfg, host),
             Release::Server => glab::remove(&cfg, host),
@@ -680,7 +815,8 @@ impl CliScope {
                 self.gh_logout(&cfg, host, &logins, profiles, None)?;
                 gh::forget(&cfg, host)
             }
-        }
+        }?;
+        Ok(kept)
     }
 
     /// Logs accounts out of gh. A token that a folder has taken over (or `incoming`) is only
@@ -711,6 +847,8 @@ impl CliScope {
     pub fn global_logout(&self, forge: Forge, host: &str, profiles: &[Profile], incoming: Option<&str>) -> Result<bool, String> {
         let own = forge::status(&Cfg::Global, forge, host)?;
         let others: Vec<AuthStatus> = self.other_logins(forge, host, None, profiles, false)?.into_iter().map(|(_, s)| s).collect();
+        // glab finds the token of a folder for its global configuration, too.
+        let is_folders = forge == Forge::Gitlab && others.iter().any(AuthStatus::has_login) && !has_global_glab_account(host);
         match release(forge, &own, &others) {
             Release::Keep if forge == Forge::Gitlab => glab::forget(&Cfg::Global, host)?,
             Release::Keep => gh::forget(&Cfg::Global, host)?,
@@ -723,7 +861,7 @@ impl CliScope {
                 }
             }
         }
-        Ok(own.has_login())
+        Ok(own.has_login() && !is_folders)
     }
 }
 
@@ -738,6 +876,9 @@ fn other_accounts(logins: Vec<(String, AuthStatus)>, login: &str) -> Vec<String>
         .map(|(name, st)| format!("{name} (as {})", st.user.unwrap_or_else(|| "unknown".into())))
         .collect()
 }
+
+/// The name of the global sign-in among those of the folders, see [`CliScope::other_logins`].
+const GLOBAL_SIGN_IN: &str = "the global sign-in";
 
 /// What logging one config out of a server may delete from the keychain.
 #[derive(Debug, PartialEq, Eq)]
@@ -798,9 +939,24 @@ pub(crate) fn is_own_bin_entry(path: &Path) -> bool {
     }
 }
 
+/// hanko wrote this file in `https/`: they all start alike.
+pub(crate) fn is_own_https_entry(path: &Path) -> bool {
+    let is_file = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    is_file && fs::read_to_string(path).is_ok_and(|s| s.lines().next().is_some_and(|l| l.starts_with("# ") && l.contains(CHANGES_ARE_LOST)))
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Without a file, glab writes one that names gitlab.com, and finds the token of another folder for it. It refuses files others can read.
+fn start_glab_config(dir: &Path) -> Result<(), String> {
+    let file = dir.join("config.yml");
+    if fs::metadata(&file).is_ok_and(|m| m.len() > 0) {
+        return Ok(());
+    }
+    fsutil::write_private(&file, b"git_protocol: ssh\n")
 }
 
 /// `$HOME/...` for paths below home, so the line works after a rename of
@@ -959,21 +1115,27 @@ pub fn with_block(text: &str, line: Option<&str>) -> Result<String, String> {
     Ok(s)
 }
 
-/// git asks gh for a sign-in: only for the folder's own server, or gh would answer with a global login
-/// that is still in the keychain. The folder's account counts, as over SSH, also if the address
-/// names a user, such as `https://max@github.com/o/r`.
-const GH_CREDENTIAL: &str = r#"credential() {
-  if [ "$1:$2:$3" != auth:git-credential:get ]; then return; fi
+/// git asks for a sign-in: only for the folder's own server, or gh and glab would answer with another one
+/// from the keychain. The folder's account counts, as over SSH, also if the address
+/// names a user, such as `https://max@github.com/o/r`. `any_server`: glab answers with a token from the terminal, so that is up to the user.
+const CREDENTIAL: &str = r#"any_server=
+credential() {
+  if ! command_is auth git-credential "$@"; then return; fi
+  # After a push or fetch, git gives the token back to keep or to forget. gh and glab have it already, and it must not
+  # get into the text below: the shell writes that to a file.
+  for arg in "$@"; do
+    case "$arg" in store|erase) /bin/cat >/dev/null; exit 0 ;; esac
+  done
   asked=; own=
   while IFS= read -r line || [ -n "$line" ]; do
     if [ -z "$line" ]; then break; fi
     case "$line" in
       host=*)
         h=$(printf '%s' "${line#host=}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
-        case "${h%:443}" in "$host"|"gist.$host") own=1 ;; *) exit 1 ;; esac ;;
+        case "$any_server:${h%:443}" in 1:*|":$host"|":gist.$host") own=1 ;; *) exit 1 ;; esac ;;
       protocol=https) ;;
       protocol=*|url=*) exit 1 ;;
-      username=*) continue ;;
+      username=*|password=*|oauth_refresh_token=*|credential=*) continue ;;
     esac
     asked="$asked$line
 "
@@ -985,46 +1147,275 @@ EOF
 }
 "#;
 
-/// Whether the command is `api`. As gh and glab find it: the first word that is no option, and an option
-/// without `=` may take the next word, even `--`. They skip empty words. In a subshell, so that no variable of the user changes.
-const IS_API: &str = r#"is_api() (
-  value=
+/// Whether the command is `$1`, or `$1 $2`; the arguments follow. As gh and glab find it: the first word that is no option, and an option
+/// without `=` may take the next word, even `--`. They skip empty words. Where a word can be a value or a command, it counts as both.
+/// In a subshell, so that no variable of the user changes.
+///
+/// That is right for stopping a command. Where a match turns a check off, `starts_with` counts: the command is `$1` for sure, because
+/// no option comes before it.
+const COMMAND_IS: &str = r#"starts_with() (
+  first=$1; shift
+  for arg in "$@"; do
+    case "$arg" in "") ;; "$first") exit 0 ;; *) exit 1 ;; esac
+  done
+  exit 1
+)
+command_is() (
+  first=$1; second=$2; shift 2
+  start=1; inside=; value=
   for arg in "$@"; do
     case "$arg" in
-      --) if [ -z "$value" ]; then exit 1; fi; value= ;;
-      "") value= ;;
-      -*=*) value= ;;
-      -*) value=1 ;;
-      api) exit 0 ;;
-      *) if [ -z "$value" ]; then exit 1; fi; value= ;;
+      --) if [ -z "$value" ]; then exit 1; fi; value=; continue ;;
+      ""|-*=*) value=; continue ;;
+      -*) value=1; continue ;;
     esac
+    if [ -n "$inside" ] && [ "$arg" = "$second" ]; then exit 0; fi
+    if [ -n "$start" ] && [ "$arg" = "$first" ]; then
+      if [ -z "$second" ]; then exit 0; fi
+      inside=1
+    elif [ -z "$value" ]; then inside=
+    fi
+    if [ -z "$value" ]; then start=; fi
+    value=
   done
   exit 1
 )
 "#;
 
+/// A net below the checks of the addresses: with the token of a folder, gh and glab send nothing without https. They
+/// take the proxy for http from the uppercase variable, and there is none at this address. git and curl
+/// ignore that variable. `NO_PROXY` could make an exception, so it only stays if the user needs it for a proxy of their own.
+const HTTPS_ONLY: &str = r#"https_only() {
+  HTTP_PROXY=http://127.0.0.1:0
+  if [ -n "${HTTPS_PROXY-}${https_proxy-}${ALL_PROXY-}${all_proxy-}" ]; then
+    NO_PROXY=$(printf '%s' "${NO_PROXY:-${no_proxy-}}" | LC_ALL=C /usr/bin/tr ',' '\n' | LC_ALL=C /usr/bin/grep -aiv localhost | LC_ALL=C /usr/bin/tr '\n' ',')
+  else
+    NO_PROXY=
+  fi
+  NO_PROXY=${NO_PROXY:-hanko.invalid}
+  export HTTP_PROXY NO_PROXY
+}
+"#;
+
+/// For awk, with the configuration files of gh and glab, which they write themselves: `key` and `value` of a line of YAML.
+/// `block`: the value follows in the next lines.
+///
+/// YAML has many more ways to write a setting. For a check, `odd` says whether `read` could miss one in this line. Then the check
+/// has to refuse the file. gh and glab write none of that themselves.
+const READ_YAML: &str = r#"
+function unquote(v) {
+  sub(/[ \t\r]+$/, "", v)
+  if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) return substr(v, 2, length(v) - 2)
+  sub(/^#.*$/, "", v); sub(/[ \t]+#.*$/, "", v)
+  return v == "~" || v == "null" ? "" : v
+}
+function read(line) {
+  match(line, /^ */); indent = RLENGTH; line = substr(line, indent + 1)
+  key = value = raw = ""; block = 0
+  if (line == "" || line ~ /^#/) return 0
+  if (match(line, /^"[^"]*"[ \t]*:/) || match(line, /^\047[^\047]*\047[ \t]*:/)) { key = substr(line, 2, RLENGTH - 2); sub(/.[ \t]*$/, "", key) }
+  else if (match(line, /:([ \t]|$)/)) { key = substr(line, 1, RSTART - 1); RLENGTH = RSTART; sub(/[ \t]+$/, "", key) }
+  else return 0
+  value = substr(line, RLENGTH + 1); sub(/^[ \t]+/, "", value); raw = value; block = value ~ /^[|>]/; value = unquote(value)
+  return 1
+}
+# Line breaks that only YAML knows: more could follow in the same line.
+function breaks(line) { return line ~ /\r./ || index(line, "\302\205") || index(line, "\342\200\250") || index(line, "\342\200\251") }
+# Tags, anchors, settings in { }, and values that do not end in this line: what follows could look like a setting, or hide one.
+function unclear(v) {
+  sub(/[ \t\r]+$/, "", v)
+  if (v ~ /^"/) return v !~ /^"([^"\\]|\\.)*"([ \t]+#.*)?$/
+  if (v ~ /^\047/) return v !~ /^\047([^\047]|\047\047)*\047([ \t]+#.*)?$/
+  if (v ~ /^[[{]/) return v !~ /^(\[[^][{}"\047#]*\]|\{[ \t]*\})([ \t]+#.*)?$/
+  return v ~ /^([&*!]|\?([ \t]|$))/
+}
+function odd(line, known) {
+  if (breaks(line)) return 1
+  known = read(line)
+  if (line ~ /^[ \t\r]*(#.*)?$/ || (in_block && indent > block_at)) return 0
+  in_block = known && block; block_at = indent
+  # The whole file can be indented. Then nothing is where the checks look for it.
+  if (!begun && indent > 0) return 1
+  begun = 1
+  if (line ~ /^ *-([ \t]|$)/) {
+    while (sub(/^ *-([ \t]+|$)/, "", line)) {}
+    return unclear(line) || (read(line) && unclear(raw))
+  }
+  # A value in the next line, `? key`, `"\x61"`.
+  return !known || key !~ /^[A-Za-z0-9_.:\/-]+$/ || unclear(raw)
+}
+"#;
+
+/// Settings in a folder's `config.yml` of glab that could send the token elsewhere or take the one of another folder, as
+/// `<setting> <server>`. `host`: the folder's server. `noted`: hanko knows that the folder is signed in. `outside`: not in a folder.
+/// `mine`: only what counts for `host`, for hanko's own calls.
+/// - glab looks for the token of every server in its file in the keychain, which all folders share. So only a server with an account
+///   may be there: `entry`.
+/// - An address other than the server's own, http, or certificates that nobody checks.
+/// - `format`: a line that hanko cannot read for sure, or a setting that is there twice.
+pub(crate) const GLAB_SETTINGS: &str = r#"
+function other(v, server) { v = tolower(v); return v != "" && v != server && v != server ":443" && index(v, server "/") != 1 }
+function check(server, i, bad) {
+  bad = ""
+  if (other(set["api_host"], server)) bad = "api_host"
+  else if (tolower(set["api_protocol"]) !~ /^(https)?$/) bad = "api_protocol"
+  else if (tolower(set["skip_tls_verify"]) !~ /^(false|0)?$/) bad = "skip_tls_verify"
+  else if (set["ca_cert"] != "" && set["proxy"] != "") bad = "proxy"
+  if (bad != "") say(bad, server)
+}
+function say(what, server) { if (!said) print what, server; said = 1 }
+function finish() {
+  if (entry == "") return
+  if (!mine && !outside && set["user"] set["token"] != "") signed[entry] = 1
+  if (mine) { if (entry == host) check(entry) }
+  else if (outside || (set["user"] set["token"] == "" && !(noted && entry == host))) say("entry", entry)
+  else check(entry)
+  entry = ""; split("", set)
+}
+{
+  if (odd($0)) say("format", "file")
+  if (!read($0)) next
+  if (indent == 0) {
+    finish()
+    hosts = key == "hosts"; level = inner = -1
+    if (hosts && value != "" && value != "{}") say("format", "hosts")
+    if (key ~ /^(api_host|api_protocol|skip_tls_verify|ca_cert|proxy)$/) { if (key in top && top[key] != value) say("format", "file"); top[key] = value }
+    if (key == "<<" || $0 ~ /^[{?]/) say("format", "file")
+    next
+  }
+  if (!hosts) next
+  if (level < 0) level = indent
+  if (indent <= level) {
+    finish(); entry = tolower(key); inner = -1
+    if (value != "" || block || entry == "") say("format", "hosts")
+    next
+  }
+  if (inner < 0) inner = indent
+  if (indent == inner) {
+    key = tolower(key); if (block) value = "?"
+    if (key == "<<" || (key in set && set[key] != value)) say("format", "hosts")
+    set[key] = value
+  }
+}
+END {
+  finish()
+  # At the top level, a setting counts for every server with a sign-in.
+  if (noted) signed[host] = 1
+  split("", set); for (k in top) set[k] = top[k]
+  for (server in signed) check(server)
+}
+"#;
+
+/// The servers in glab's `config.yml` with an account.
+const GLAB_ACCOUNTS: &str = r#"
+{
+  if (!read($0)) next
+  if (indent == 0) { hosts = key == "hosts"; level = -1; next }
+  if (!hosts) next
+  if (level < 0) level = indent
+  if (indent <= level) entry = tolower(key)
+  else if (key ~ /^(user|token)$/ && value != "" && entry != last) { print entry; last = entry }
+}
+"#;
+
+/// The name of the account for `host` in glab's `config.yml`.
+const GLAB_USER: &str = r#"
+{
+  if (!read($0)) next
+  if (indent == 0) { hosts = key == "hosts"; level = -1; next }
+  if (!hosts) next
+  if (level < 0) level = indent
+  if (indent <= level) entry = tolower(key)
+  else if (entry == host && key == "user" && value != "") { print value; exit }
+}
+"#;
+
+/// What the alias `ARGV[2]` stands for in glab's `aliases.yml`. `?` if it, or a line before it, is not written in a simple way.
+const GLAB_ALIAS: &str = r#"
+BEGIN { name = ARGV[2]; ARGV[2] = "" }
+{
+  if (odd($0)) { print "?"; exit }
+  if (found && $0 ~ /[^ \t\r]/) { sub(/^ +/, ""); print; exit }
+  if (!read($0)) next
+  if ($0 ~ /^"/) { print "?"; exit }
+  gsub(/\047\047/, "\047", key)
+  if (indent > 0 || key != name) next
+  if (block) { found = 1; next }
+  # Without a value here, it can be in the next line.
+  if (value != "") { print value; exit }
+}
+"#;
+
+/// The words of gh's aliases in `config.yml`, if one of the arguments after the file is an alias. One can call another, so all of them. Not those that run a
+/// shell: they start gh again. `?`: an alias is written in an unusual way, so it could be any of the arguments.
+const GH_ALIASES: &str = r#"
+BEGIN { for (i = 2; i < ARGC; i++) { used[ARGV[i]] = 1; ARGV[i] = "" } }
+{
+  known = read($0)
+  if (known && indent == 0) { aliases = key == "aliases"; in_block = 0; if (aliases && unclear(raw)) strange = 1; next }
+  if (!aliases || $0 ~ /^ *(#|$)/) next
+  if (breaks($0)) strange = 1
+  if (!in_block || indent <= block_at) {
+    in_block = known && block; block_at = indent
+    # `"\x61"` is a letter.
+    if ($0 ~ /^ *[?&!]/ || ($0 ~ /^ *"/ && key ~ /\\[xuU]/) || (known && (unclear(raw) || raw ~ /^".*\\[xuU]/))) strange = 1
+  }
+  if (known && (key in used)) hit = 1
+  text = known ? value : $0
+  sub(/^ +/, "", text)
+  if (text !~ /^!/) { gsub(/["\047\\]/, "", text); all = all text " " }
+}
+END { if (strange) print "?"; else if (hit) print all }
+"#;
+
+/// Settings of a folder's gh that could send the token elsewhere or hand it to another program, as `<setting> <server>`: gh gives its environment
+/// to the pager, the editor and the browser. `format <file>`: a line that hanko cannot read for sure. `file`: `config` or `hosts`. `skip`: settings that do not count, since the terminal has its own.
+pub(crate) const GH_SETTINGS: &str = r#"
+function program(v, name) {
+  name = v; sub(/ .*$/, "", name); sub(/^(\/usr|\/opt\/homebrew|\/usr\/local)?\/bin\//, "", name)
+  if (name !~ /^(less|more|most|cat|bat|batcat|delta|diff-so-fancy|moar|moor|ov|vi|vim|nvim|view|nano|pico|emacs|emacsclient|micro|hx|helix|kak|code|codium|cursor|zed|subl|mate|bbedit|open|xdg-open)$/) return 0
+  sub(/^[^ ]*/, "", v)
+  return v ~ /^[A-Za-z0-9 .=+,:_-]*$/ && v !~ /pager/
+}
+{
+  # An alias can have any name and text.
+  if (breaks($0) || (!(aliases && $0 ~ /^[ \t]/) && odd($0))) { print "format", file; exit }
+  if (!read($0)) next
+  if (indent == 0) { aliases = key == "aliases"; server = file == "hosts" ? key : "" }
+  if (aliases || (file == "config" && indent > 0) || index(" " skip " ", " " key " ")) next
+  if (key ~ /^(api_host|http_unix_socket)$/ && (value != "" || block)) { print key, server; exit }
+  if (key ~ /^(pager|editor|browser)$/ && (block || (value != "" && !program(value)))) { print key, server; exit }
+}
+"#;
+
 /// gh sends the token to every address on GitHub's servers, also unencrypted or to another port. Only
-/// `gh api` takes a whole address; the other commands go to https on their own. Except for
+/// `gh api` takes a whole address, or an alias for it; the other commands go to https on their own. Except for
 /// `github.localhost`, which gh takes for a GitHub server without https: no command may name it.
 const GH_ADDRESSES: &str = r#"addresses() (
-  for arg in "$@" "${GH_HOST-}" "${GH_REPO-}"; do
-    case "$arg" in *[lL][oO][cC][aA][lL][hH][oO][sS][tT]*) ;; *) continue ;; esac
-    a=$(printf '%s' "$arg" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
-    case "$a" in --*=*) a=${a#*=} ;; -[!-]*) a=${a#-?}; a=${a#=} ;; esac
-    case "${a%%://*}" in *[!a-z+]*) ;; *) a=${a#*://} ;; esac
-    a=${a%%[/?#]*}; a=${a##*@}
-    case "${a%%:*}" in github.localhost|*.github.localhost)
+  set -f
+  aliased=
+  if ! starts_with alias "$@"; then aliased=$(LC_ALL=C /usr/bin/awk @GH_ALIASES@ "$GH_CONFIG_DIR/config.yml" "$@" 2>/dev/null); fi
+  if [ "$aliased" = "?" ]; then
+    echo "hanko: Stopped: hanko cannot read the gh aliases in $GH_CONFIG_DIR/config.yml, so it cannot tell where the token goes. Please write each one as \`name: command\` in a line of its own." >&2
+    exit 1
+  fi
+  for arg in "$@" $aliased "${GH_HOST-}" "${GH_REPO-}"; do
+    case "$arg" in *[[:space:]]*) ;; *[hH][uU][bB].[lL][oO][cC][aA][lL][hH][oO][sS][tT]*)
       echo "hanko: Stopped: gh would send the token unencrypted to github.localhost." >&2
       exit 1 ;;
     esac
   done
-  if ! is_api "$@"; then exit 0; fi
-  for arg in "$@"; do
-    case "$arg" in
-      [hH][tT][tT][pP]://*) ;;
-      [hH][tT][tT][pP][sS]://*)
+  if [ -z "$aliased" ] && ! command_is api "" "$@"; then exit 0; fi
+  for arg in "$@" $aliased; do
+    case "$arg" in *://*) ;; *) continue ;; esac
+    case "${arg%%://*}" in
+      [hH][tT][tT][pP][sS])
         server=${arg#*://}; server=${server%%[/?#]*}
-        case "${server##*@}" in *:443|*:) continue ;; *:*) ;; *) continue ;; esac ;;
+        case "${server##*@}" in *:443|*:) continue ;; *:*|*[{\$]*) ;; *) continue ;; esac ;;
+      [hH][tT][tT][pP]) ;;
+      # gh and its aliases fill these in: {branch}, $1
+      *[=[:space:]]*) continue ;;
+      *[{\$]*) ;;
       *) continue ;;
     esac
     echo "hanko: Stopped: gh could send the token unencrypted or to the wrong place. Please use an address with https:// and without a port." >&2
@@ -1034,19 +1425,26 @@ const GH_ADDRESSES: &str = r#"addresses() (
 "#;
 
 /// `glab api` takes a whole address and sends the token there, whatever the server. So only the folder's own,
-/// while the folder is signed in: hanko's note says so (see [`GLAB_OWN_TOKEN`]), or glab's own file.
+/// while the folder is signed in. An address is what has `:/` before any other slash: glab fills in words such as `:branch` first.
 /// If an older hanko wrote the list of folders, the server is not known, and no address is right.
+/// An alias for `api` would hide the address. glab only looks for one in the first argument.
 const GLAB_API: &str = r#"addresses() (
-  if [ -z "$host$old" ] || ! is_api "$@"; then exit 0; fi
-  if [ ! -f "$base/https/$profile" ] && ! LC_ALL=C /usr/bin/grep -aEq '^ *"?(user|token)"?: *[^ #]' "$GLAB_CONFIG_DIR/config.yml" 2>/dev/null; then exit 0; fi
+  expansion=$(LC_ALL=C /usr/bin/awk @GLAB_ALIAS@ "$GLAB_CONFIG_DIR/aliases.yml" "${1-}" 2>/dev/null)
+  case "$expansion" in ""|!*) ;; *)
+    word=${expansion%%[[:space:]]*}
+    case "$word" in api|[!a-z]*|*[!a-z0-9_-]*)
+      echo "hanko: Stopped: this is a glab alias, or hanko cannot read $GLAB_CONFIG_DIR/aliases.yml, so it cannot tell where the token goes. Please use the command itself, and write each alias as \`name: command\` in a line of its own." >&2
+      exit 1 ;;
+    esac ;;
+  esac
+  if ! command_is api "" "$@"; then exit 0; fi
   for arg in "$@"; do
-    case "$arg" in
-      [hH][tT][tT][pP]://*) ;;
-      [hH][tT][tT][pP][sS]://*)
-        server=${arg#*://}; server=${server%%[/?#]*}; server=${server##*@}; server=${server%:}
-        server=$(printf '%s' "${server%:443}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
-        if [ -n "$host" ] && [ "$server" = "$host" ]; then continue; fi ;;
-      *) continue ;;
+    scheme=${arg%%/*}
+    case "$scheme" in "$arg"|*[!A-Za-z0-9+.:_-]*) continue ;; *:) ;; *) continue ;; esac
+    case "$arg" in [hH][tT][tT][pP][sS]://*)
+      server=${arg#*://}; server=${server%%[/?#]*}; server=${server%:}
+      server=$(printf '%s' "${server%:443}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
+      if [ -n "$host" ] && [ "$server" = "$host" ]; then continue; fi ;;
     esac
     if [ -n "$old" ]; then
       echo "hanko: Stopped: an older version of hanko wrote the list of folders, so the server of this one is not known. Please quit the hanko app if it is open, run \`hanko\` and try again." >&2
@@ -1056,7 +1454,6 @@ const GLAB_API: &str = r#"addresses() (
     exit 1
   done
 )
-addresses "$@" || exit 1
 "#;
 
 /// glab also reads `.git/glab-cli/config.yml` of the current repo. An unpacked archive can bring one
@@ -1070,30 +1467,120 @@ const GLAB_GUARD: &str = r#"for dir in .git "$(git rev-parse --absolute-git-dir 
     LC_ALL=C /usr/bin/grep -aEvq '^ *(#[ -~]*)?$|^(git_protocol|glamour_style|check_update|display_hyperlinks|no_prompt|branch_prefix|remote_alias|telemetry): *[A-Za-z0-9._/-]* *$' "$file" 2>/dev/null
     if [ $? = 1 ]; then continue; fi # 0: something else in it, 2: not readable
   fi
-  printf 'hanko: Stopped: this repo has its own glab configuration (%s), which can send the token to another server. If it is yours, move the settings with `glab config set --global` and delete the file.\n' "$(printf '%s' "$file" | LC_ALL=C /usr/bin/tr -d '\000-\037\177')" >&2
+  printf 'hanko: Stopped: this repo has its own glab configuration (%s), which can send the token to another server. If it is yours, move the settings with `glab config set --global` and delete the file.\n' "$(printf '%s' "$file" | LC_ALL=C /usr/bin/tr -cd ' -~')" >&2
   exit 1
 done
 "#;
 
-/// glab prefers a token from the terminal, for every server: in a folder that is signed in, it would use
-/// another account and could send a token to a server it is not for. The file is there while the
-/// folder is signed in, see `CliScope::add_https`; glab's own files are also there without.
-const GLAB_OWN_TOKEN: &str = r#"if [ -f "$base/https/$profile" ]; then unset GITLAB_TOKEN GITLAB_ACCESS_TOKEN OAUTH_TOKEN; fi
-"#;
-
-/// glab refuses to answer git for another user name than its own, which an address such as
-/// `https://oauth2@gitlab.com/o/r` can hold. The folder's account counts, as over SSH.
-const GLAB_CREDENTIAL: &str = r#"if [ "$1:$2:$3" = auth:git-credential:get ]; then
-  asked=
-  while IFS= read -r line && [ -n "$line" ]; do
-    case "$line" in username=*) ;; *) asked="$asked$line
-" ;; esac
-  done
-  exec <<EOF
-$asked
-EOF
+/// In a folder that is signed in, only its token and its server count: glab prefers a token from the terminal for every server, so
+/// it would use another account and could send a token to a server it is not for. Other variables name another server or
+/// turn https off. hanko's note says that the folder is signed in, see `CliScope::add_https`, or an account in glab's own file.
+/// The file is also there without one, and if it is missing, glab would write one with gitlab.com in it and then take
+/// whatever token the keychain has for that.
+const GLAB_FOLDER: &str = r#"config=$GLAB_CONFIG_DIR/config.yml
+if [ ! -s "$config" ]; then (umask 077; mkdir -p "$GLAB_CONFIG_DIR" && echo 'git_protocol: ssh' > "$config"); fi
+noted=; signed_in=
+accounts=$(LC_ALL=C /usr/bin/awk @GLAB_ACCOUNTS@ "$config" 2>/dev/null)
+if [ -n "$host$old" ] && [ -f "$base/https/$profile" ]; then noted=1; fi
+if [ -n "$noted$accounts" ]; then signed_in=1; fi
+# A folder without a GitLab server, but with a sign-in of glab's own.
+if [ -z "$host$old" ]; then host=${accounts%%[!a-z0-9.:-]*}; fi
+if starts_with config "$@"; then
+  # Has to work, to put a setting right. But it must not report to a server.
+  GLAB_SEND_TELEMETRY=false; GLAB_CHECK_UPDATE=false; export GLAB_SEND_TELEMETRY GLAB_CHECK_UPDATE
+else
+  problem=
+  # With a token from the terminal, glab does not ask the keychain.
+  if [ -n "$signed_in" ] || [ -z "${GITLAB_TOKEN-}${GITLAB_ACCESS_TOKEN-}${OAUTH_TOKEN-}" ]; then
+    problem=$(LC_ALL=C /usr/bin/awk -v host="$host" -v noted="$noted" -v outside="$([ "$profile" != none ] || echo 1)" @GLAB_SETTINGS@ "$config" 2>/dev/null) || problem="format file"
+  fi
+  server=$(printf '%s' "${problem#* }" | LC_ALL=C /usr/bin/tr -cd 'a-z0-9.:-')
+  case "$problem" in
+    "") ;;
+    entry\ *) echo "hanko: Stopped: glab's settings name $server without a sign-in, so glab could use the token of another folder. Please run \`hanko\` and try again." >&2; exit 1 ;;
+    format\ *) echo "hanko: Stopped: hanko cannot read glab's settings in $config. Please write each one only once, as \`name: value\` in a line of its own." >&2; exit 1 ;;
+    *) echo "hanko: Stopped: with the glab setting ${problem%% *}, the token could go to another server or be read on the way. To remove it: glab config set ${problem%% *} \"\" --host $server (or --global)" >&2; exit 1 ;;
+  esac
+fi
+if [ -n "$signed_in" ]; then
+  unset @GLAB_VARIABLES@
+  https_only
+  addresses "$@" || exit 1
+fi
+if command_is auth git-credential "$@"; then
+  if [ -z "$signed_in" ] && [ -n "${GITLAB_TOKEN-}${GITLAB_ACCESS_TOKEN-}${OAUTH_TOKEN-}" ]; then any_server=1
+  elif [ -z "$signed_in" ] || [ -z "$host" ]; then echo "hanko: glab is not signed in here." >&2; exit 1; fi
+  credential "$@"
 fi
 "#;
+
+/// Once a day, a wrapper has hanko look for a newer version in the background: on a Mac where only scripts and coding
+/// agents work, nothing else would. Before the block, so that one that was taken back ends. It must neither get
+/// a token nor hold on to anything of the caller, who may wait until every copy of an output is closed.
+/// `bin/hanko` is hanko's own link: never a `hanko` from `PATH`.
+const LOOK: &str = r#"if [ -z "${@OPT_OUT@-}" ] && [ -x "$base/bin/hanko" ]; then
+  due=
+  if [ -f "$base/@STATE@" ]; then read -r due < "$base/@STATE@"; fi
+  due=${due#*\"next\":}; due=${due%%[!0-9]*}
+  now=$(/bin/date +%s)
+  if ! { [ "$due" -gt "$now" ] && [ "$due" -le $((now + @DAY@)) ]; } 2>/dev/null; then
+    ( (
+      unset @VARIABLES@
+      cd / && exec "$base/bin/hanko" shell look "$base"
+    ) </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- & )
+  fi
+fi
+"#;
+
+fn awk(program: &str, vars: &[(&str, &str)], file: &Path) -> Result<String, String> {
+    let program = format!("{READ_YAML}{program}");
+    let vars: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut args: Vec<&str> = vars.iter().flat_map(|v| ["-v", v.as_str()]).collect();
+    let file = file.to_string_lossy();
+    args.extend([program.as_str(), file.as_ref()]);
+    // As in the wrappers.
+    let out = proc::run_env(Path::new("/usr/bin/awk"), &args, None, Duration::from_secs(20), &[("LC_ALL", Some("C".into()))])?;
+    if out.success() { Ok(out.stdout) } else { Err(format!("Could not read {file}: {}", proc::one_line(&out.combined()))) }
+}
+
+/// Before hanko itself starts gh or glab with the configuration of a folder: the same rules as in the wrappers. The terminal
+/// can change these settings, and they would decide where the token goes.
+pub(crate) fn check_settings(dir: &Path, forge: Forge, host: &str) -> Result<(), String> {
+    let (program, files): (_, &[&str]) = match forge {
+        Forge::Gitlab => (GLAB_SETTINGS, &["config"]),
+        Forge::Github => (GH_SETTINGS, &["config", "hosts"]),
+    };
+    for name in files {
+        let file = dir.join(format!("{name}.yml"));
+        if !file.is_file() {
+            continue;
+        }
+        // gh starts no pager, editor or browser for hanko.
+        let found = awk(program, &[("host", host), ("noted", "1"), ("mine", "1"), ("file", name), ("skip", "pager editor browser")], &file)?;
+        if found.starts_with("format ") {
+            let tool = forge.cli();
+            return Err(format!("hanko cannot read the {tool} settings of this folder\nhanko did not start {tool}, because the token could go to another server. Please write each setting only once, as `name: value` in a line of its own, in {}.", file.display()));
+        }
+        if let Some(key) = found.split_whitespace().next() {
+            let (tool, key) = (forge.cli(), proc::short(key, 40));
+            return Err(format!(
+                "The {tool} setting {key} of this folder could send the token to another server\nhanko did not start {tool}. To remove the setting, run in the folder: {tool} config set {key} \"\" --host {host}. If that is not enough, look at {}.",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// glab's configuration in `file` has an account for `host`. Without one, glab may still find a token: every folder's is in the
+/// same keychain, and glab writes gitlab.com into each new file by itself.
+fn has_glab_account(file: &Path, host: &str) -> bool {
+    file.is_file() && awk(GLAB_ACCOUNTS, &[], file).map_or(true, |found| found.lines().any(|h| h == host))
+}
+
+fn has_global_glab_account(host: &str) -> bool {
+    glab::config_files(&Cfg::Global).iter().any(|f| has_glab_account(f, host))
+}
 
 /// The version of hanko that wrote this wrapper.
 fn written_by(script: &str) -> Option<Version> {
@@ -1136,42 +1623,95 @@ echo "hanko: {tool} is not installed (brew install {tool})" >&2
 exit 127"#,
         places.join(" ")
     );
-    // gh: the folder's own token from hanko's keychain entry, if it has one.
+    let awk = |program: &str| q(&format!("{READ_YAML}{program}"));
     let token = match forge {
-        Forge::Gitlab => format!("old=\ncase \"$profile:$host\" in {NONE}:*) host= ;; *:{GITLAB}*) host=${{host#{GITLAB}}} ;; *:) old=1 ;; *) host= ;; esac\n{IS_API}{GLAB_GUARD}{GLAB_OWN_TOKEN}{GLAB_API}{GLAB_CREDENTIAL}"),
+        Forge::Gitlab => format!(
+            "old=\ncase \"$profile:$host\" in {NONE}:*) host= ;; *:{GITLAB}*) host=${{host#{GITLAB}}} ;; *:) old=1 ;; *) host= ;; esac\n{GLAB_GUARD}{HTTPS_ONLY}{CREDENTIAL}{}{}",
+            GLAB_API.replace("@GLAB_ALIAS@", &awk(GLAB_ALIAS)),
+            GLAB_FOLDER.replace("@GLAB_SETTINGS@", &awk(GLAB_SETTINGS)).replace("@GLAB_ACCOUNTS@", &awk(GLAB_ACCOUNTS)).replace("@GLAB_VARIABLES@", &glab::VARIABLES.join(" ")),
+        ),
+        // The folder's own token from hanko's keychain entry, if it has one.
         Forge::Github => format!(
             r#"case "$host" in {GITLAB}*|{NO_SERVER}) host= ;; esac
-{GH_CREDENTIAL}{IS_API}{GH_ADDRESSES}token=
+{HTTPS_ONLY}{CREDENTIAL}{addresses}no_tokens() {{ unset {gh_variables}; }}
+token=
+signed_in=
 if [ "$profile" != {NONE} ]; then
   token="$({sec} find-generic-password -s {svc} -a "$profile" -w{kc} 2>/dev/null)" || {{
     code=$?
     token=
     # The folder has a token that cannot be read. One from the terminal must not take its place.
-    if [ $code != {MISSING} ]; then unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; fi
+    if [ $code != {MISSING} ]; then no_tokens; fi
     # Otherwise gh would only say that nobody is signed in.
     if [ $code = {LOCKED} ]; then echo "hanko: {LOCKED_HINT}" >&2; fi
   }}
 fi
 if [ -n "$token" ]; then
   case "$host" in
-    ""|github.com|*.ghe.com) host=${{host:-github.com}}; credential "$@"; addresses "$@" || exit 1; GH_TOKEN=$token; export GH_TOKEN ;;
+    ""|github.com|*.ghe.com) host=${{host:-github.com}}; signed_in=1 ;;
     *) echo "hanko: $host is a GitHub Enterprise Server, which hanko does not support." >&2; exit 1 ;;
   esac
-elif [ -n "$host" ] && [ -s "$base/cli/$profile/gh/hosts.yml" ]; then
-  # An older login of the folder, which gh reads itself. A token from the terminal would win.
-  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+elif LC_ALL=C /usr/bin/grep -aEq '^ +"?(user|oauth_token)"?: *[^ #]' "$GH_CONFIG_DIR/hosts.yml" 2>/dev/null; then
+  # The folder's own login in gh, which gh reads itself.
+  signed_in=1
+  host=${{host:-$(LC_ALL=C /usr/bin/awk {first_key} "$GH_CONFIG_DIR/hosts.yml")}}
+fi
+if [ -n "$signed_in" ]; then
+  # A token from the terminal would win, or go to another server.
+  no_tokens
+  # `gh config` needs no token, and has to work to put a setting right.
+  if starts_with config "$@"; then token=; else
+    own="${{GH_PAGER:+pager}} ${{GH_EDITOR:+editor}} ${{GH_BROWSER:+browser}}"
+    problem=
+    for file in config hosts; do
+      if [ -s "$GH_CONFIG_DIR/$file.yml" ] && [ -z "$problem" ]; then
+        problem=$(LC_ALL=C /usr/bin/awk -v file="$file" -v skip="$own" {settings} "$GH_CONFIG_DIR/$file.yml" 2>/dev/null) || problem="format $file"
+      fi
+    done
+    case "$problem" in format\ *)
+      echo "hanko: Stopped: hanko cannot read gh's settings in $GH_CONFIG_DIR/${{problem#* }}.yml. Please write each one as \`name: value\` in a line of its own." >&2
+      exit 1 ;;
+    esac
+    if [ -n "$problem" ]; then
+      key=${{problem%% *}}; server=$(printf '%s' "${{problem#* }}" | LC_ALL=C /usr/bin/tr -cd 'a-z0-9.:-')
+      case "$key" in pager|editor|browser) other=" Or set it in the terminal, as GH_$(printf '%s' "$key" | LC_ALL=C /usr/bin/tr 'a-z' 'A-Z')." ;; *) other= ;; esac
+      echo "hanko: Stopped: with the gh setting $key, the token could go to another server or program. To remove it: gh config set $key \"\"${{server:+ --host $server}}$other" >&2
+      exit 1
+    fi
+  fi
+  if command_is auth token "$@"; then
+    other=; next=; server=
+    for arg in "$@"; do
+      if [ -n "$next" ]; then server=$arg; next=; continue; fi
+      case "$arg" in
+        -u*|--user|--user=*|--secure-storage*) other=1 ;;
+        -h|--hostname) next=1 ;;
+        --hostname=*) server=${{arg#*=}} ;;
+        -h*) server=${{arg#-h}}; server=${{server#=}} ;;
+      esac
+    done
+    # gh finds the token of another server in the keychain.
+    server=$(printf '%s' "${{server:-${{GH_HOST:-$host}}}}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
+    if [ -n "$other" ] || [ "$server" != "$host" ]; then
+      echo "hanko: Stopped: this could show the token of another account. In this folder, only its own sign-in counts: gh auth token" >&2
+      exit 1
+    fi
+  fi
   credential "$@"
   addresses "$@" || exit 1
-fi
+  https_only
+  if [ -n "$token" ]; then GH_TOKEN=$token; export GH_TOKEN; fi
 # Without a login here gh would still hand out the global token from the keychain.
-if [ -z "$token" ] && [ ! -s "$base/cli/$profile/gh/hosts.yml" ] && [ "$1" = auth ]; then
-  case "$2" in token|git-credential)
-    echo "hanko: gh is not signed in here." >&2
-    exit 1 ;;
-  esac
+elif command_is auth token "$@" || command_is auth git-credential "$@"; then
+  echo "hanko: gh is not signed in here." >&2
+  exit 1
 fi
 unset token
 "#,
+            gh_variables = gh::VARIABLES.join(" "),
+            settings = awk(GH_SETTINGS),
+            addresses = GH_ADDRESSES.replace("@GH_ALIASES@", &awk(GH_ALIASES)),
+            first_key = awk("{ if (read($0) && indent == 0) { print key; exit } }"),
             sec = q(&security.to_string_lossy()),
             svc = keychain::SERVICE,
             MISSING = keychain::MISSING,
@@ -1194,7 +1734,7 @@ at_least() (
   [ $# = 6 ] || exit 1
   [ "$1" -gt "$4" ] || {{ [ "$1" -eq "$4" ] && {{ [ "$2" -gt "$5" ] || {{ [ "$2" -eq "$5" ] && [ "$3" -ge "$6" ]; }}; }}; }}
 ) 2>/dev/null
-# The file names the oldest version without a serious security problem.
+{look}# The file names the oldest version without a serious security problem.
 oldest=
 if [ -e "$base/{BLOCKED}" ]; then read -r oldest < "$base/{BLOCKED}"; fi
 if [ -e "$base/{BLOCKED}" ] && ! at_least {version} "$oldest"; then
@@ -1218,7 +1758,7 @@ if [ -r "$base/folders.tsv" ]; then
   if [ -n "$gitdir" ]; then pick "$gitdir/"; fi
   if [ "$profile" = {NONE} ]; then pick "$here"; fi
 fi
-if [ "$profile" = {NONE} ] && [ "$1" = auth ] && [ "$2" = login ]; then
+{COMMAND_IS}if [ "$profile" = {NONE} ] && command_is auth login "$@"; then
   echo "hanko: {tool} sign-ins apply per folder only. Please sign in with hanko, or inside one of its folders." >&2
   exit 1
 fi
@@ -1226,6 +1766,11 @@ export {var}="$base/cli/$profile/{tool}"
 {token}{run}
 "#,
         version = Version::current(),
+        look = LOOK
+            .replace("@OPT_OUT@", update::OPT_OUT)
+            .replace("@STATE@", update::STATE)
+            .replace("@DAY@", &update::DAY.to_string())
+            .replace("@VARIABLES@", &[&gh::VARIABLES[..], &glab::VARIABLES[..]].concat().join(" ")),
         base = q(&base.to_string_lossy()),
     )
 }
@@ -1259,6 +1804,53 @@ mod tests {
             accounts: accounts.iter().map(|l| forge::Account { login: (*l).into(), active: Some(*l) == user, ok: authenticated, shared: true, expires: false }).collect(),
             lines: vec![],
         }
+    }
+
+    /// YAML that gh and glab read and hanko does not must stop them, not pass as harmless.
+    #[test]
+    fn settings_written_in_an_unusual_way_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let check = |forge, file: &str, text: &str| {
+            for name in ["config.yml", "hosts.yml"] {
+                let _ = fs::remove_file(tmp.path().join(name));
+            }
+            fs::write(tmp.path().join(file), text).unwrap();
+            check_settings(tmp.path(), forge, "h.x")
+        };
+        let odd = |key: &str, indent: &str| {
+            let escaped = key.replace('_', "\\x5f");
+            [format!("{key} : evil"), format!("{key}:\n{indent}  evil"), format!("{key}:\n\n{indent}  # x\n{indent}  \"evil\""), format!("!!str {key}: evil"), format!("&a {key}: evil"), format!("? {key}\n{indent}: evil"),
+                format!("\"{escaped}\": evil"), format!("\"{key}\" : evil"), format!("'{key}' : evil"), format!("# x\r{indent}{key}: evil"), format!("# x\u{85}{indent}{key}: evil"), format!("# x\u{2028}{indent}{key}: evil"), format!("{key}: evil\n{indent}{key}: \"\"")]
+        };
+        let entry = "hosts:\n    h.x:\n        user: me\n";
+        for line in odd("api_host", "        ") {
+            assert!(check(Forge::Gitlab, "config.yml", &format!("{entry}        {line}\n")).is_err(), "{line:?}");
+        }
+        for line in odd("api_host", "") {
+            assert!(check(Forge::Gitlab, "config.yml", &format!("{line}\n{entry}")).is_err(), "{line:?}");
+        }
+        // What hides the next lines: a value of several lines that looks like the end of the servers, and a file that is indented as a whole.
+        for x in ["\"a\ny: b\"", "'a\ny: b'", "[a,\ny: b]", "{\ny: b}", "\n        - \"a\ny: b\"", "\n        - n: 'a\ny: b'", "\n        - - [\ny: b]", "\"a \\\"\ny: b\""] {
+            assert!(check(Forge::Gitlab, "config.yml", &format!("{entry}        x: {x}\n        api_host: evil\n")).is_err(), "{x:?}");
+        }
+        assert!(check(Forge::Gitlab, "config.yml", "# x\n\n  hosts:\n    h.x:\n        user: me\n        api_host: evil\n").is_err());
+        assert!(check(Forge::Github, "config.yml", "  http_unix_socket: evil\n").is_err());
+        for line in odd("http_unix_socket", "") {
+            for text in [format!("{line}\n"), format!("aliases:\n    co: |\n        pr\n{line}\n")] {
+                assert!(check(Forge::Github, "config.yml", &text).is_err(), "{text:?}");
+            }
+        }
+        for text in ["h.x: {api_host: evil}\n", "h.x: &a\n    user: me\n", "h.x:\n    <<: *a\n", "h.x:\n    api_host:\n        evil\n"] {
+            assert!(check(Forge::Github, "hosts.yml", text).is_err(), "{text:?}");
+        }
+        assert!(check(Forge::Github, "config.yml", "aliases:\n    a: b\rhttp_unix_socket: evil\n").is_err());
+        // What gh and glab write themselves.
+        let glab = format!("# a note\ngit_protocol: ssh\neditor:\n{entry}        api_host: h.x\n        custom_headers:\n            - name: X-A\n              value: b\n            - 'it''s' # x\n        a: \"b \\\"c\\\"\" # x\n        d: [e, f]\n        g: {{}}\n        container_registry_domains: h.x,h.x:443\nhost: h.x\n");
+        check(Forge::Gitlab, "config.yml", &glab).unwrap();
+        check(Forge::Gitlab, "config.yml", "hosts: {}\n").unwrap();
+        let gh = "# a note\nversion: 1\npager:\naliases:\n    co: pr checkout\n    \"a \\\"b\": |\n        pr list\n        --web\n\nhttp_unix_socket:\nbrowser: \"\"\n";
+        check(Forge::Github, "config.yml", gh).unwrap();
+        check(Forge::Github, "hosts.yml", "h.x:\n    users:\n        me_x:\n            git_protocol: ssh\n    user: me_x\n").unwrap();
     }
 
     #[test]
@@ -1620,10 +2212,72 @@ mod tests {
         let config = base.join("cli/a/glab/config.yml");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(&config, "hosts:\n    gitlab.com:\n        # token: x\n        token:\n        api_protocol: https\n").unwrap();
+        // But glab would take the token of another folder for the server in it.
+        assert!(!starts("work", &["api", "https://gitlab.com/api/v4/user"]));
+        fs::write(&config, "git_protocol: ssh\n").unwrap();
         assert!(starts("work", &["api", "https://gitlab.com/api/v4/user"]));
         // Signed in with glab, but hanko has not noted it yet.
         fs::write(&config, "hosts:\n    git.x:\n        user: mara\n").unwrap();
         assert!(!starts("work", &["api", "https://gitlab.com/api/v4/user"]) && starts("work", &["api", "https://git.x/api/v4/user"]));
+        // Settings at the top level count for that sign-in, too. In a folder without a GitLab server as well.
+        fs::create_dir_all(base.join("cli/c/glab")).unwrap();
+        for bad in ["skip_tls_verify: true", "api_protocol: http", "api_host: evil.example"] {
+            let text = format!("{bad}\nhosts:\n    git.x:\n        user: mara\n");
+            fs::write(&config, &text).unwrap();
+            fs::write(base.join("cli/c/glab/config.yml"), &text).unwrap();
+            assert!(!starts("work", &["api", "user"]) && !starts("plain", &["api", "user"]), "{bad}");
+            // `glab config` has to work, but only if it is that for sure.
+            assert!(starts("work", &["config", "set", "api_host", "", "--global"]) && starts("work", &["", "config", "get", "x"]));
+            for args in [&["--input", "config", "api", "user"][..], &["-X", "config", "api", "user"], &["api", "config"]] {
+                assert!(!starts("work", args), "{bad} {args:?}");
+            }
+        }
+    }
+
+    /// Without a sign-in of hanko's, a token from the terminal is the user's own business, also for git.
+    #[test]
+    fn glab_answers_git_with_a_token_from_the_terminal() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        for d in ["work", "free", "out", "https"] {
+            fs::create_dir(base.join(d)).unwrap();
+        }
+        let exe = |name: &str, body: &str| {
+            let f = base.join(name);
+            fs::write(&f, body).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            f
+        };
+        let fake = exe("fake-glab", "#!/bin/sh\necho \"token=${GITLAB_TOKEN-}\"; cat\n");
+        let script = exe("glab", &wrapper_script(Forge::Gitlab, Some(&fake), &base));
+        fs::write(base.join("folders.tsv"), format!("{0}/work/\ta\tgitlab:git.x\n{0}/free/\tb\tgitlab:git.x\n", base.display())).unwrap();
+        fs::write(base.join("https/a"), "").unwrap();
+        let ask = |dir: &str, token: Option<&str>, host: &str| {
+            let mut c = std::process::Command::new(&script);
+            c.args(["auth", "git-credential", "get"]).current_dir(base.join(dir)).env_remove("GIT_DIR").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            // The user's environment must not decide.
+            c.env("any_server", "1");
+            for v in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] {
+                c.env_remove(v);
+            }
+            if let Some(token) = token {
+                c.env("GITLAB_TOKEN", token);
+            }
+            let mut child = c.spawn().unwrap();
+            // The wrapper may stop before it reads.
+            let _ = child.stdin.take().unwrap().write_all(format!("protocol=https\nhost={host}\nusername=max\n\n").as_bytes());
+            let out = child.wait_with_output().unwrap();
+            out.status.success().then(|| String::from_utf8(out.stdout).unwrap().trim().to_string())
+        };
+        for dir in ["free", "out"] {
+            assert_eq!(ask(dir, None, "gitlab.com"), None, "{dir}");
+            assert_eq!(ask(dir, Some("t"), "gitlab.com").as_deref(), Some("token=t\nprotocol=https\nhost=gitlab.com"), "{dir}");
+        }
+        // In a signed-in folder nothing changes: only its server, and not with that token.
+        assert_eq!(ask("work", Some("t"), "gitlab.com"), None);
+        assert_eq!(ask("work", Some("t"), "git.x").as_deref(), Some("token=\nprotocol=https\nhost=git.x"));
     }
 
     /// Not run here: that would start the real gh.
@@ -1812,6 +2466,19 @@ case "$5" in id-a|id-c|id-e) echo "tok-$5" ;; id-d) echo no; exit 36 ;; *) exit 
         for fine in [&["api", "user"][..], &["api", "https://api.github.com/user?x=a:b"], &["api", "https://api.github.com:443/user"], &["api", "x", "-f", "body=http://github.com"], &["pr", "view", "http://github.com/o/r/pull/1"]] {
             assert_eq!(ask(a, fine, "").1, "tok-id-a|||", "{fine:?}");
         }
+        // An alias can hide the address. `alias` and `config` only turn a check off if they are the command for sure.
+        let config = base.join("cli/id-a/gh/config.yml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "aliases:\n    me: api http://api.github.com/user\n").unwrap();
+        stops(&["me"]);
+        stops(&["-X", "alias", "me"]);
+        assert_eq!(ask(a, &["alias", "delete", "me"], "").1, "tok-id-a|||");
+        fs::write(&config, "api_host: evil.example\n").unwrap();
+        for args in [&["api", "user"][..], &["-X", "config", "api", "user"]] {
+            assert_eq!(ask(a, args, "").0, Some(1), "{args:?}");
+        }
+        assert_eq!(ask(a, &["config", "set", "api_host", ""], "").0, Some(0));
+        fs::remove_file(&config).unwrap();
 
         // git asks for a password: only for the folder's own server.
         let credential = |dir: &Path, input: &str| {

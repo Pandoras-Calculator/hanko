@@ -78,13 +78,13 @@ export function run(command, args, { dir = "/", env = {}, input = "" } = {}) {
 /* ---------- the checks ---------- */
 
 let [count, failed] = [0, 0];
-/** `gets`: who may get a token, as `<token> <server>`, and each of them has to. `ok`: `null` if the exit code does not matter. */
+/** `gets`: who may get a token, as `<token> <server>`, and each of them has to. `null`: the next check says. `stopped`, `ok`: `null` if it does not matter. */
 export async function check(what, result, { gets = [], stopped = false, ok = !stopped, says } = {}) {
   const r = await result;
   const got = [...new Set(r.seen.filter((s) => s.token).map((s) => `${s.token} ${s.at}`))].sort();
   const wrong = [];
-  if (got.join() !== [...gets].sort().join()) wrong.push(`tokens went to [${got}], expected [${gets}]`);
-  if (stopped !== r.err.includes("hanko: Stopped")) wrong.push(stopped ? "hanko did not stop it" : "hanko stopped it");
+  if (gets && got.join() !== [...gets].sort().join()) wrong.push(`tokens went to [${got}], expected [${gets}]`);
+  if (stopped !== null && stopped !== r.err.includes("hanko: Stopped")) wrong.push(stopped ? "hanko did not stop it" : "hanko stopped it");
   if (stopped && r.seen.length) wrong.push("a server was asked although hanko stopped it");
   if (ok !== null && ok !== (r.code === 0)) wrong.push(`exit code ${r.code}`);
   if (!Object.values(TOKENS).includes(says) && Object.values(TOKENS).some((t) => (r.out + r.err).includes(t))) wrong.push("the output shows a token");

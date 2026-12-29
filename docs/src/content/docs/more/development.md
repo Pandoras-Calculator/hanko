@@ -42,6 +42,9 @@ HOME=$(mktemp -d) HANKO_DATA_DIR=/tmp/hanko-test cargo run -p hanko-cli -- add ~
 Every pull request runs the tests, clippy and the build, plus `cargo audit` and `bun audit`. The two audits also run every week and before
 every release, and so does the search for secrets.
 
+CI uses fixed versions, so a new compiler or Bun never gets into a release unnoticed. Bun's version is `packageManager` in `package.json` (keep
+the one in `docs/package.json` the same), Rust's is in `ci.yml` and `release.yml`. Raise them by hand.
+
 ### hanko with the real gh and glab
 
 The tests above use stand-ins for `gh` and `glab`. This one uses the real ones in a small Linux VM, with
@@ -58,7 +61,7 @@ The VM has no network. A server inside it plays GitHub, GitLab and a foreign ser
 `e2e/run.sh` pins the versions of `gh` and `glab` with their checksums; the first run downloads them and the image of the VM. The keychain of the Mac is a
 stand-in there. Not part of it: the app, SSH and sign-ins on the real servers. Try these with `scripts/try.sh`.
 
-It does not run in CI. The hook for `git push` (see below) runs it if the code of hanko changed.
+It does not run in CI. The hook for `git push` (see below) runs it on `main` if the code of hanko changed.
 
 ### Search for secrets
 
@@ -68,8 +71,12 @@ Two tools look for tokens and keys committed by mistake: [secretlint](https://gi
 ```sh
 brew install betterleaks          # once; secretlint comes with bun install
 bun run secrets                   # both, or secrets:files and secrets:history
-git config core.hooksPath .githooks   # once per clone: runs both before every push, and the VM test above when the code changes
+install -m 755 .githooks/pre-push .git/hooks/pre-push   # once per clone, and again when the hook changes
 ```
+
+The last line runs both before every push, and the VM test above when the code changes. On other branches than `main` the hook only searches the
+history: the rest would run code of that branch, which can be somebody else's. Do not set `core.hooksPath` to `.githooks`. Then a branch could bring
+its own hooks, and Git would run them as soon as you check it out. If you did: `git config --unset core.hooksPath`.
 
 If one finds a real secret, revoke it first: deleting the line does not remove it from the history. If the value is made up, for example in a
 test, add exactly that value to `.secretlintrc.json` and its fingerprint to `.betterleaksignore`.
@@ -113,7 +120,7 @@ Two settings on GitHub make sure that nobody else can publish. Without them, eve
 hanko looks for new versions in the tap, not in the releases. Users see a release only once its formula is there.
 
 If a release fixes a serious security problem, set `minimum_safe` in `scripts/formula.sh` to its version before you tag it. Older versions
-then [block gh and glab](../security/#if-your-version-is-not-safe) until people update. That stops their work, so use it only for problems such as a leaked token.
+then [block gh and glab](../../cli/commands/#hanko-upgrade-update) until people update. That stops their work, so use it only for problems such as a leaked token.
 
 Without further setup, copy `hanko.rb` from the release to `Formula/` in `Pandoras-Calculator/homebrew-tap`. To have the workflow do this, set up a
 deploy key once:

@@ -39,6 +39,7 @@ const GITLAB = "gitlab https://git.test:443";
 const GITHUB = "github https://api.github.com:443";
 
 console.log("\nhanko: set up");
+const DATA = `${HOME}/Library/Application Support/io.github.timosg.hanko`;
 const own = "[alias]\n\tst = status\n";
 writeFileSync(`${HOME}/.gitconfig`, own);
 for (const dir of ["work/a", "oss/b", "plain/c", "elsewhere"]) await run("git", ["init", "-q", `${HOME}/${dir}`]);
@@ -74,11 +75,37 @@ await check("git over https, GitHub", fetch("oss/b", "https://github.com/a/b.git
 await check("git over https with another server: no token", fetch("work/a", "https://evil.test/a/b.git"), { ok: false });
 await check("git over https in another folder: no token", fetch("plain/c", "https://git.test/a/b.git"), { ok: false });
 
+console.log("\nhanko: settings that lead elsewhere");
+const settings = readdirSync(`${DATA}/cli`).map((d) => `${DATA}/cli/${d}/glab/config.yml`).find((f) => existsSync(f) && readFileSync(f, "utf8").includes("git.test:"));
+const before = readFileSync(settings, "utf8");
+for (const line of ["api_host: evil.test", "api_protocol: http", "skip_tls_verify: true"]) {
+  writeFileSync(settings, before.replace("    git.test:\n", `    git.test:\n        ${line}\n`));
+  await fact(`${line} is in the settings`, readFileSync(settings, "utf8") !== before, true);
+  await check(`hanko check, ${line}: no token`, hanko(["check", "work"]), { ok: null });
+  await check(`hanko, ${line}: no GitLab token`, hanko([]), { gets: [GITHUB], ok: null });
+  await check(`stopped: glab, ${line}`, at("work/a", "glab", ["api", "user"]), { stopped: true });
+  await check(`git over https, ${line}: no token`, fetch("work/a", "https://git.test/a/b.git"), { stopped: null, ok: false });
+}
+writeFileSync(settings, before);
+await check("hanko after that", hanko([]), { gets: [GITLAB, GITHUB], says: "mara@work.test" });
+// glab writes gitlab.com into every new configuration. The token of the folder must not get there.
+writeFileSync(settings, before.replace("    git.test:\n", "    gitlab.com:\n        api_host: gitlab.com\n    git.test:\n"));
+await check("hanko shell install, with another server", hanko(["shell", "install"]), { gets: null, ok: null });
+await fact("the other server is gone", readFileSync(settings, "utf8").includes("gitlab.com"), false);
+await check("glab for gitlab.com: no token", at("work/a", "glab", ["api", "--hostname", "gitlab.com", "user"]), { ok: null });
+await check("glab outside the folders: no token", at("elsewhere", "glab", ["api", "--hostname", "git.test", "user"]), { ok: null });
+
 console.log("\nhanko: sign out and uninstall");
 await check("hanko logout, GitLab", hanko(["logout", "work"]), { gets: [GITLAB] });
 await fact("the GitLab token is gone", files(TOKENS.gitlab), []);
 await check("glab after that: no token", at("work/a", "glab", ["api", "user"]), { ok: null });
 await check("git over https after that: no token", fetch("work/a", "https://git.test/a/b.git"), { ok: false });
+// A setting that keeps hanko from starting glab does not keep the token. Here glab has it in its file, which hanko empties first.
+await check("hanko login again, GitLab", hanko(["login", "work", "--token-stdin"], { input: TOKENS.gitlab }), { gets: [GITLAB], says: "mara" });
+writeFileSync(settings, readFileSync(settings, "utf8").replace("    git.test:\n", "    git.test:\n        skip_tls_verify: true\n"));
+await fact("skip_tls_verify is in the settings again", readFileSync(settings, "utf8").includes("skip_tls_verify: true"), true);
+await check("hanko logout, with skip_tls_verify", hanko(["logout", "work"]), { gets: [] });
+await fact("the GitLab token is gone again", files(TOKENS.gitlab), []);
 await check("hanko uninstall, still signed in to GitHub", hanko(["uninstall", "-y"]), { ok: true });
 await fact("the keychain is empty", keychain(), []);
 const config = readFileSync(`${HOME}/.gitconfig`, "utf8");

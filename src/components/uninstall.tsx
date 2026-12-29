@@ -136,7 +136,10 @@ function PlanList({ plan, nothing }: { plan: UninstallPlan; nothing: boolean }) 
         ))}
         {plan.gitconfigBlock && <Item>Remove the hanko block from {code("~/.gitconfig")}. Other folders then use your default identity</Item>}
         {plan.managedFiles.map((f) => (
-          <Item key={f}>Delete {code(f)}</Item>
+          <Item key={f}>
+            Delete {code(f)}
+            {plan.ownSettings.includes(f) && ". It has settings of your own, so hanko makes a backup first"}
+          </Item>
         ))}
         {plan.logins.map((l) => (
           <Item key={`${l.folder}:${l.cli}`}>

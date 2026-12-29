@@ -80,7 +80,7 @@ pub fn run_env(
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     // Token env vars would override the stored credentials and make the
     // status misleading; the app only works with keychain-stored logins.
-    for var in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] {
+    for var in crate::glab::VARIABLES.iter().chain(&crate::gh::VARIABLES) {
         cmd.env_remove(var);
     }
     for (k, v) in env {
@@ -277,12 +277,12 @@ pub fn strip_ansi(s: &str) -> String {
 
 /// Characters without a shape of their own, other than control characters: joiners, soft hyphens, marks
 /// for the direction of the text, fillers and variants. Unicode calls them `Default_Ignorable_Code_Point`.
-/// And its two line breaks.
+/// And its two line breaks, the notes between lines, and the empty Braille pattern.
 pub fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2800}'
         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// `c` belongs to an emoji such as 👩‍💻 or ❤️, so it can stay as it is.
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}[31mrot\u{1b}[0m\r\n\tok ✓"), "rot\n\tok ✓");
         // Shown as `me@work.example`, but not that.
         assert_eq!(strip_ansi("me@\u{202e}elpmaxe.krow\u{202c}"), "me@<U+202E>elpmaxe.krow<U+202C>");
-        for c in "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2060}\u{2066}\u{feff}\u{ad}\u{61c}\u{fe0f}\u{3164}".chars() {
+        for c in "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2060}\u{2066}\u{feff}\u{ad}\u{61c}\u{fe0f}\u{3164}\u{2800}\u{fff9}\u{fffb}".chars() {
             assert_eq!(strip_ansi(&format!("me@wo{c}rk")), format!("me@wo<U+{:04X}>rk", c as u32));
         }
         // In an emoji they are no secret.

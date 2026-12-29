@@ -24,7 +24,16 @@ pub fn data_dir() -> Result<PathBuf, String> {
         // External tools run in another folder (see `proc::run_env`).
         return std::path::absolute(&dir).map_err(|e| format!("HANKO_DATA_DIR: {e}"));
     }
-    Ok(home_dir()?.join("Library/Application Support").join(APP_ID))
+    Ok(usual_data_dir(&home_dir()?))
+}
+
+fn usual_data_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support").join(APP_ID)
+}
+
+/// `dir` is the data folder of `home`, not one that `HANKO_DATA_DIR` names.
+pub fn is_usual_data_dir(dir: &Path, home: &Path) -> bool {
+    dir == usual_data_dir(home)
 }
 
 /// Expands a leading `~` or `~/` to the home directory. Other paths are

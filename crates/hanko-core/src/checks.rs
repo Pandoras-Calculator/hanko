@@ -1,6 +1,6 @@
 //! Per-profile health checks, shown as a traffic light.
 
-use crate::companions::{git_dir_of, is_server_of, own_git_dir, url_host, walk};
+use crate::companions::{common_git_dir, git_dir_of, is_server_of, own_git_dir, url_host, walk};
 use crate::hanko::Hanko;
 use crate::profiles::Profile;
 use crate::{cliscope, forge, native, paths, proc, ssh};
@@ -38,6 +38,9 @@ pub struct CheckReport {
 /// Most characters of foreign text (a repo's setting, a server's answer) in a message.
 const MAX_QUOTE: usize = 300;
 
+/// The same for the path of a repo. Its name can hold hundreds of spaces, and wrap into something like a line of hanko's own.
+const MAX_PATH: usize = 1000;
+
 /// How long hanko looks at all repos together. Usually milliseconds, but an unpacked archive can bring
 /// hundreds of repos that git hangs on.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,10 +48,18 @@ const LOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How deep hanko looks for repos: `<folder>/<group>/<subgroup>/<repo>`.
 const REPO_DEPTH: usize = 3;
 
-/// The repos in the folder and its linked ones that should use its identity, the nearest first.
-/// Not those in a folder inside it that has a rule of its own. Worktrees only if there is nothing
-/// else: git goes by their main repo, which may belong to another folder. The flag: there are such.
-fn repos_of(h: &Hanko, p: &Profile) -> Result<(Vec<PathBuf>, bool), String> {
+/// See [`repos_of`].
+struct Repos {
+    /// Should use the folder's identity, the nearest first. Worktrees come last.
+    own: Vec<PathBuf>,
+    /// Worktrees whose main repo belongs to another folder: git uses the identity of that one.
+    foreign: Vec<PathBuf>,
+    /// Their `.git` leads nowhere.
+    broken: Vec<PathBuf>,
+}
+
+/// The repos in the folder and its linked ones. Not those in a folder inside it that has a rule of its own.
+fn repos_of(h: &Hanko, p: &Profile) -> Result<Repos, String> {
     let real = |d: &str| h.normalize_dir(Path::new(d));
     let views: Vec<_> = h.profiles()?.into_iter().filter(|v| v.in_block || v.profile.id == p.id).collect();
     let others = views.iter().filter(|v| v.profile.id != p.id);
@@ -57,30 +68,38 @@ fn repos_of(h: &Hanko, p: &Profile) -> Result<(Vec<PathBuf>, bool), String> {
     let own_rules = own_rules.iter().filter(|r| (!r.managed || r.unknown) && r.overridden_by.is_none() && r.identity.as_ref().is_some_and(|i| i.email.is_some()));
     skip.extend(own_rules.filter_map(|r| real(&native::rule_dir(&r.condition, &h.home)?)));
 
-    let mut foreign = false;
-    let (mut out, mut worktrees): (Vec<PathBuf>, Vec<PathBuf>) = (vec![], vec![]);
+    let mut r = Repos { own: vec![], foreign: vec![], broken: vec![] };
+    let mut worktrees: Vec<PathBuf> = vec![];
     for dir in p.directories().filter_map(|d| real(d)) {
         let mut found = vec![];
         walk(&dir, REPO_DEPTH, &skip, &mut |d| {
-            if own_git_dir(d).is_some() && !out.contains(&d.to_path_buf()) {
-                found.push(d.to_path_buf());
+            let repo = d.to_path_buf();
+            if own_git_dir(d).is_some() {
+                if !r.own.contains(&repo) {
+                    found.push(repo);
+                }
             } else if let Some(g) = git_dir_of(d) {
                 match h.containing(&views, &g).first() {
-                    Some(o) if o.profile.id != p.id => foreign = true,
-                    _ => worktrees.push(d.to_path_buf()),
+                    Some(o) if o.profile.id != p.id => r.foreign.push(repo),
+                    _ => worktrees.push(repo),
                 }
+            } else if std::fs::symlink_metadata(d.join(".git")).is_ok() {
+                r.broken.push(repo);
             }
         });
         found.sort_by_key(|r| (r.components().count(), r.clone()));
-        out.extend(found);
+        r.own.extend(found);
     }
-    if out.is_empty() {
-        out.extend(worktrees.into_iter().min());
+    for list in [&mut worktrees, &mut r.foreign, &mut r.broken] {
+        list.sort();
+        list.dedup();
     }
-    Ok((out, foreign))
+    r.own.extend(worktrees);
+    Ok(r)
 }
 
 /// What git uses in a repo.
+#[derive(PartialEq, Eq)]
 struct Used {
     /// `user.email`, empty if not set.
     email: String,
@@ -90,6 +109,8 @@ struct Used {
     other_author: Vec<(&'static str, String)>,
     /// The same from outside the repo, mostly from `~/.gitconfig`: setting, email and file.
     author_elsewhere: Vec<(&'static str, String, String)>,
+    /// Names that differ from the folder's: setting, value and whether the repo sets it itself.
+    other_name: Vec<(&'static str, String, bool)>,
     /// The SSH key in words, if it is not the folder's, and whether the repo sets it itself.
     other_key: Option<(String, bool)>,
 }
@@ -114,19 +135,22 @@ fn look_at(h: &Hanko, p: &Profile, repo: &Path) -> Result<Used, String> {
     if own_git_dir(repo).and_then(|g| std::fs::metadata(g.join("config")).ok()).is_some_and(|m| !m.is_file()) {
         return Err("The settings of the repo (.git/config) are not a normal file".into());
     }
-    let out = h.git_run(repo, &["config", "--show-scope", "--show-origin", "-z", "--get-regexp", r"^((user|author|committer)\.email|core\.sshcommand)$"])?;
+    let out = h.git_run(repo, &["config", "--show-scope", "--show-origin", "-z", "--get-regexp", r"^((user|author|committer)\.(name|email)|core\.sshcommand)$"])?;
     // 1: not set.
     if !out.success() && out.code != Some(1) {
         return Err(format!("Git cannot read the repo: {}", proc::short(&out.combined(), MAX_QUOTE)));
     }
-    let mut used = Used { email: String::new(), own_email: false, other_author: vec![], author_elsewhere: vec![], other_key: None };
+    let mut used = Used { email: String::new(), own_email: false, other_author: vec![], author_elsewhere: vec![], other_name: vec![], other_key: None };
+    let mut names = [("user.name", None), ("author.name", None), ("committer.name", None)];
     let (mut author, mut committer) = (None, None);
     let mut parts = out.stdout.split('\0');
     // The last one wins.
     while let (Some(scope), Some(origin), Some(entry)) = (parts.next(), parts.next(), parts.next()) {
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
         let own = matches!(scope, "local" | "worktree");
-        if key == "user.email" {
+        if let Some((_, name)) = names.iter_mut().find(|(k, _)| *k == key) {
+            *name = Some((value.trim().to_string(), own));
+        } else if key == "user.email" {
             (used.email, used.own_email) = (value.trim().to_string(), own);
         } else if key == "author.email" {
             author = Some((own, value.trim().to_string(), origin));
@@ -134,6 +158,12 @@ fn look_at(h: &Hanko, p: &Profile, repo: &Path) -> Result<Used, String> {
             committer = Some((own, value.trim().to_string(), origin));
         } else {
             used.other_key = other_key(h, p, value, own).map(|k| (k, own));
+        }
+    }
+    for (key, set) in names {
+        // git takes an empty author or committer as not set.
+        if let Some((name, own)) = set.filter(|(n, _)| *n != p.git_user_name && (key == "user.name" || !n.is_empty())) {
+            used.other_name.push((key, name, own));
         }
     }
     for (key, set) in [("author.email", author), ("committer.email", committer)] {
@@ -151,6 +181,8 @@ fn look_at(h: &Hanko, p: &Profile, repo: &Path) -> Result<Used, String> {
         // Homebrew's git translates its messages, but not this name.
         if out.combined().contains("safe.directory") {
             let trust = match repo.to_str().and_then(paths::command_arg) {
+                // Git reads `/*` at the end as all repos in the folder around it.
+                _ if repo.file_name().is_some_and(|n| n == "*") => "Rename its folder first: Git would take the name “*” for all repos next to it".into(),
                 Some(path) => format!("If you trust it: git config --global --add safe.directory {path}"),
                 None => "If you trust it, open the repo in the terminal and run: git config --global --add safe.directory \"$(pwd -P)\"".into(),
             };
@@ -166,7 +198,10 @@ fn look_at(h: &Hanko, p: &Profile, repo: &Path) -> Result<Used, String> {
 /// The key a `core.sshCommand` names, if it is not the folder's. In a command that the repo itself sets
 /// (`by_repo`), nothing else may differ either: it can name another program, a proxy or a second key.
 fn other_key(h: &Hanko, p: &Profile, command: &str, by_repo: bool) -> Option<String> {
-    let own = p.ssh_key_path.as_deref()?;
+    let Some(own) = p.ssh_key_path.as_deref() else {
+        let named = native::ssh_key_from_command(command).map_or("another SSH command".into(), |k| format!("SSH key {}", proc::short(&k, MAX_QUOTE)));
+        return (by_repo && !command.trim().is_empty()).then_some(named);
+    };
     let real = |k: &str| {
         let k = ["$HOME/", "${HOME}/"].iter().find_map(|v| k.strip_prefix(v)).map_or(k.to_string(), |rest| format!("~/{rest}"));
         paths::expand_tilde_with(&k, &h.home).ok().map(|k| k.canonicalize().unwrap_or(k))
@@ -181,7 +216,7 @@ fn other_key(h: &Hanko, p: &Profile, command: &str, by_repo: bool) -> Option<Str
 /// The command is plain ssh with one key, and at most the options that the folder uses, too.
 fn only_names_the_key(h: &Hanko, p: &Profile, command: &str) -> bool {
     let (mut keys, mut rest) = (0, vec![]);
-    let mut words = command.split_whitespace();
+    let mut words = command.split_ascii_whitespace();
     while let Some(w) = words.next() {
         match w {
             "-i" => {
@@ -192,11 +227,16 @@ fn only_names_the_key(h: &Hanko, p: &Profile, command: &str) -> bool {
             w => rest.push(w),
         }
     }
-    // hanko adds this one itself.
+    // Without it, ssh also offers the keys of the agent, and git may work as another account.
+    let own = own_ssh_options(h, p);
+    let only_this_key = |options: &str| options.to_ascii_lowercase().replace("-oidentitiesonly", "-o identitiesonly").contains("-o identitiesonly=yes");
+    if (p.config_file.is_none() || only_this_key(&own.join(" "))) && !only_this_key(command) {
+        return false;
+    }
     let others = |options: Vec<String>| options.join(" ").replace("-o IdentitiesOnly=yes", "").split_whitespace().map(str::to_string).collect::<Vec<_>>();
     keys == 1 && native::ssh_options(&rest.join(" "), &h.home).is_some_and(|o| {
         let o = others(o);
-        o.is_empty() || o == others(own_ssh_options(h, p))
+        o.is_empty() || o == others(own.clone())
     })
 }
 
@@ -230,13 +270,21 @@ fn elsewhere(h: &Hanko, p: &Profile, set: &[(&'static str, String, String)]) -> 
 /// The name of a repo may come from an unpacked archive and hold anything.
 fn display(h: &Hanko, repo: &Path) -> String {
     let home = h.normalize_dir(&h.home).unwrap_or_else(|| h.home.clone());
-    proc::one_line(&paths::contract_tilde_with(&repo.to_string_lossy(), &home))
+    proc::short(&paths::contract_tilde_with(&repo.to_string_lossy(), &home), MAX_PATH)
 }
 
+/// A worktree in which git uses the same as in its main repo, or in another worktree of it, is not listed again: they share their settings.
 fn look_at_all(h: &Hanko, p: &Profile, repos: Vec<PathBuf>) -> Vec<Repo> {
     let start = Instant::now();
     let used = proc::for_each(&repos, |r| if start.elapsed() < LOOK_TIMEOUT { look_at(h, p, r) } else { Err("Git took too long for the other repos".into()) });
-    repos.into_iter().zip(used).collect()
+    let mut all: Vec<(Option<PathBuf>, Repo)> = vec![];
+    for (repo, used) in repos.into_iter().zip(used) {
+        let common = common_git_dir(&repo);
+        if common.is_none() || !all.iter().any(|(c, (_, u))| *c == common && *u == used) {
+            all.push((common, (repo, used)));
+        }
+    }
+    all.into_iter().map(|(_, repo)| repo).collect()
 }
 
 /// Variables of this terminal that git uses instead of the given settings, e.g. from direnv. Only
@@ -278,8 +326,8 @@ fn no_look_into(h: &Hanko, p: &Profile, folder: &str) -> Option<String> {
 }
 
 /// The folders that are gone come first: the repos of the others say nothing about them.
-fn check_email(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, active: bool) -> Check {
-    let mut check = check_email_in(h, p, repo, foreign, active);
+fn check_email(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, broken: bool, active: bool) -> Check {
+    let mut check = check_email_in(h, p, repo, foreign, broken, active);
     let mut lines: Vec<String> = p.directories().filter_map(|d| no_look_into(h, p, d)).collect();
     if !lines.is_empty() {
         if repo.is_some() || check.level == Level::Fail || no_look_into(h, p, &p.directory).is_none() {
@@ -291,7 +339,7 @@ fn check_email(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, activ
     check
 }
 
-fn check_email_in(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, active: bool) -> Check {
+fn check_email_in(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, broken: bool, active: bool) -> Check {
     let check = |level, message| Check { id: "email", label: "Git email".into(), level, message };
     if let Some(now) = h.spelled_now(p) {
         return check(
@@ -306,7 +354,9 @@ fn check_email_in(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, ac
         );
     }
     let Some((repo, used)) = repo else {
-        let why = if foreign {
+        let why = if broken {
+            "No repo here that Git can read, only a .git that leads nowhere"
+        } else if foreign {
             "Only worktrees here whose main repo belongs to another folder. Git uses the identity of that folder"
         } else {
             "No Git repo found in the folder"
@@ -325,7 +375,7 @@ fn check_email_in(h: &Hanko, p: &Profile, repo: Option<&Repo>, foreign: bool, ac
         }
         Ok(u) if u.email == p.git_user_email && !u.author_elsewhere.is_empty() => check(Level::Fail, elsewhere(h, p, &u.author_elsewhere)),
         // The same email can come from elsewhere, but not the name and the key.
-        Ok(u) if u.email == p.git_user_email && !u.own_email && !active => check(
+        Ok(u) if u.email == p.git_user_email && !active => check(
             Level::Fail,
             format!("{} is right, but the folder is not active, so Git may use another name or SSH key\nTo activate it: hanko activate {}", u.email, p.name),
         ),
@@ -359,10 +409,10 @@ const MAX_LISTED: usize = 10;
 
 /// Repos where git uses another email or SSH key, mostly because they set it themselves. That can be on
 /// purpose, so it is a warning. The first one's email has a check of its own.
-fn check_repos(h: &Hanko, p: &Profile, repos: &[Repo]) -> Check {
+fn check_repos(h: &Hanko, p: &Profile, repos: &[Repo], foreign: &[PathBuf], broken: &[PathBuf]) -> Check {
     let check = |level, message| Check { id: "repos", label: "Other repos".into(), level, message };
     let mut lines = vec![];
-    let (mut own_emails, mut own_key) = (vec![], false);
+    let (mut own_emails, mut own_names, mut own_key) = (vec![], vec![], false);
     for (n, (repo, used)) in repos.iter().enumerate() {
         // Asks git again, so only for those that are shown.
         let from = |own: bool| match own {
@@ -393,6 +443,17 @@ fn check_repos(h: &Hanko, p: &Profile, repos: &[Repo]) -> Check {
                 for (setting, email, _) in u.author_elsewhere.iter().filter(|x| !same(x)) {
                     why.push(format!("{} as {setting}, from another Git setting", proc::short(email, MAX_QUOTE)));
                 }
+                for (setting, name, own) in &u.other_name {
+                    // From `~/.gitconfig`, `author.name` is the same everywhere.
+                    if !own && *setting != "user.name" && n > 0 {
+                        continue;
+                    }
+                    let shown = if name.is_empty() { "nothing".into() } else { proc::short(name, MAX_QUOTE) };
+                    why.push(format!("“{shown}” as {setting}, {}", if *own { "set in the repo itself" } else { "from another Git setting" }));
+                    if *own && !own_names.contains(setting) {
+                        own_names.push(*setting);
+                    }
+                }
                 if let Some((key, own)) = &u.other_key {
                     own_key |= own;
                     why.push(format!("{key}, {}", if *own { "set in the repo itself" } else { "from another Git setting" }));
@@ -404,6 +465,22 @@ fn check_repos(h: &Hanko, p: &Profile, repos: &[Repo]) -> Check {
         }
     }
     let differ = lines.len();
+    // Not among those that use the folder's identity, so the report must not look as if they were.
+    let list = |repos: &[PathBuf], what: &str| {
+        let shown: Vec<String> = repos.iter().take(MAX_LISTED).map(|r| display(h, r)).collect();
+        let more = repos.len().saturating_sub(MAX_LISTED);
+        (!repos.is_empty()).then(|| format!("{what}: {}{}", shown.join(", "), if more > 0 { format!(" … and {more} more") } else { String::new() }))
+    };
+    let extra: Vec<String> = [
+        list(foreign, "Worktrees of repos in another folder, whose identity Git uses there"),
+        list(broken, "Not checked, because .git leads nowhere"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if differ == 0 && !extra.is_empty() {
+        return check(Level::Warn, extra.join("\n"));
+    }
     if differ == 0 {
         return match repos.len() {
             0 | 1 => check(Level::Skip, "No other repos found in the folder".into()),
@@ -415,9 +492,11 @@ fn check_repos(h: &Hanko, p: &Profile, repos: &[Repo]) -> Check {
         lines.truncate(MAX_LISTED);
         lines.push(format!("… and {} more", differ - MAX_LISTED));
     }
-    lines.insert(0, format!("Another email or SSH key in {differ} of {} repos", repos.len()));
+    lines.insert(0, format!("Another name, email or SSH key in {differ} of {} repos", repos.len()));
     lines.extend(own_emails.iter().map(|setting| unset("email", &[*setting])));
+    lines.extend(own_names.iter().map(|setting| unset("name", &[*setting])));
     lines.extend(own_key.then(|| unset("key", &["core.sshCommand"])));
+    lines.extend(extra);
     check(Level::Warn, lines.join("\n"))
 }
 
@@ -429,18 +508,28 @@ pub(crate) fn own_emails(h: &Hanko, p: &Profile) -> Option<String> {
     }
     // Most repos set none, and a look at their file is quicker than starting git in each.
     let may_set = |r: &PathBuf| {
-        let config = own_git_dir(r).and_then(|g| crate::fsutil::read_untrusted(&g.join("config"))).map(|c| c.to_ascii_lowercase());
+        // Then the settings are in another place, and only git knows which.
+        if own_git_dir(r).is_some_and(|g| std::fs::symlink_metadata(g.join("commondir")).is_ok()) {
+            return true;
+        }
+        let config = common_git_dir(r).and_then(|g| crate::fsutil::read_untrusted(&g.join("config"))).map(|c| c.to_ascii_lowercase());
         config.is_none_or(|c| ["email", "include", "worktreeconfig"].iter().any(|k| c.contains(k)))
     };
-    let repos = look_at_all(h, p, repos_of(h, p).ok()?.0.into_iter().filter(may_set).collect());
+    let repos = look_at_all(h, p, repos_of(h, p).ok()?.own.into_iter().filter(may_set).collect());
     let own: Vec<(&Path, Vec<(&str, &str)>)> = repos.iter().filter_map(|(r, u)| Some((r.as_path(), u.as_ref().ok()?.replaced(p)))).filter(|(_, own)| !own.is_empty()).collect();
-    let (repo, settings) = own.first()?;
+    let unread: Vec<&Repo> = repos.iter().filter(|(_, u)| u.is_err()).collect();
+    let not_checked = unread.first().map(|(r, _)| match unread.len() {
+        1 => format!("One repo could not be checked: {}\nTo see why: hanko check {}", display(h, r), p.name),
+        n => format!("{n} repos could not be checked, such as {}\nTo see why: hanko check {}", display(h, r), p.name),
+    });
+    let Some((repo, settings)) = own.first() else { return not_checked };
     let (_, email) = settings.first()?;
     let first = format!("{} ({})", display(h, repo), proc::short(email, MAX_QUOTE));
-    Some(match own.len() {
+    let said = match own.len() {
         1 => format!("One repo sets another email itself and keeps it: {first}\n{}", sets(settings).1),
         n => format!("{n} repos set another email themselves and keep it, such as {first}\nTo see them all: hanko check {}", p.name),
-    })
+    };
+    Some(not_checked.map_or(said.clone(), |n| format!("{said}\n{n}")))
 }
 
 /// `git remote -v` of each repo. From git, so that rules like `url.<base>.insteadOf` count. Empty if git
@@ -697,7 +786,11 @@ fn check_ssh(p: &Profile, address: Option<&SshAddress>, own: &[String], pinned: 
             // The server writes most of this. Only single lines of it get into the report.
             let all = out.combined();
             let (accepted, text) = split_verbose(&all);
-            let welcome = text.lines().find(|l| l.contains(forge.ssh_success_marker())).map(str::trim);
+            // The server can write the words of a welcome, and those of ssh, before anyone is signed in. But if it then lets
+            // nobody in, ssh exits with 255.
+            let let_in = !out.timed_out && out.code.is_some_and(|c| c != 255);
+            let signed_in = let_in && all.lines().any(|l| l.starts_with("Authenticated to ") && l.contains(" using \"publickey\""));
+            let welcome = text.lines().filter(|_| signed_in).find(|l| l.contains(forge.ssh_success_marker())).map(str::trim);
             match welcome {
                 Some(w) if let Some(m) = let_in_by_another(p, host, key, &accepted, &all) => Check { id: "ssh", label, level: Level::Fail, message: format!("{m}\nssh says: {}", proc::short(w, MAX_QUOTE)) },
                 Some(w) => Check { id: "ssh", label, level: Level::Ok, message: proc::short(w, MAX_QUOTE) },
@@ -790,7 +883,7 @@ pub(crate) fn run(
     pinned_hosts: Option<&Path>,
     cli_status: impl FnOnce() -> Result<forge::AuthStatus, String> + Send,
 ) -> Result<CheckReport, String> {
-    let (found, foreign) = repos_of(h, p)?;
+    let Repos { own: found, foreign, broken } = repos_of(h, p)?;
     let mut repos = look_at_all(h, p, found);
     // A repo with an email of its own says nothing about the folder's rule. It is among the others.
     if let Some(i) = repos.iter().position(|(_, u)| !matches!(u, Ok(u) if u.own_email || !u.other_author.is_empty())) {
@@ -798,7 +891,8 @@ pub(crate) fn run(
     }
     let active = h.profiles()?.iter().any(|v| v.applied && v.profile.id == p.id);
     // An inactive folder applies nowhere yet, and without any repo there is nothing to add: the first check says so.
-    let others = (active && !repos.is_empty()).then(|| check_repos(h, p, &repos));
+    let any = !(repos.is_empty() && foreign.is_empty() && broken.is_empty());
+    let others = (active && any).then(|| check_repos(h, p, &repos, &foreign, &broken));
     let remotes = if p.ssh_key_path.is_some() { remotes_of(h, &repos) } else { vec![] };
     // A repo with another key says nothing about the folder's.
     let public = on_public_server(p, remotes.iter().zip(&repos).filter(|(_, (_, u))| u.as_ref().is_ok_and(|u| u.other_key.is_none())).map(|(r, _)| r));
@@ -811,14 +905,14 @@ pub(crate) fn run(
         let cli = s.spawn(|| check_cli(h, p, cli_status));
         (ssh.join().expect("ssh check"), cli.join().expect("cli check"))
     });
-    let mut checks = vec![check_email(h, p, repos.first(), foreign, active)];
+    let mut checks = vec![check_email(h, p, repos.first(), !foreign.is_empty(), foreign.is_empty() && !broken.is_empty(), active)];
     checks.extend(others);
     checks.push(ssh);
     checks.push(cli);
     let overall = checks.iter().map(|c| c.level).filter(|l| *l != Level::Skip).max().unwrap_or(Level::Skip);
     Ok(CheckReport {
         overall,
-        test_repo: repos.first().map(|(r, _)| proc::one_line(&r.to_string_lossy())),
+        test_repo: repos.first().map(|(r, _)| proc::short(&r.to_string_lossy(), MAX_PATH)),
         checks,
     })
 }

@@ -115,12 +115,22 @@ pub fn parse_rules(content: &str) -> Vec<RawRule> {
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
+    #[serde(serialize_with = "as_shown")]
     pub name: Option<String>,
+    #[serde(serialize_with = "as_shown")]
     pub email: Option<String>,
     /// `-i <key>` from `core.sshCommand`.
+    #[serde(serialize_with = "as_shown")]
     pub ssh_key: Option<String>,
+    #[serde(serialize_with = "as_shown")]
     pub ssh_command: Option<String>,
+    #[serde(serialize_with = "as_shown")]
     pub signing_key: Option<String>,
+}
+
+/// The file can come from a repo. The window and `--json` get what people can see, hanko itself the real value.
+fn as_shown<S: serde::Serializer>(value: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    value.as_deref().map(proc::one_line).serialize(s)
 }
 
 /// What a `core.sshCommand` gives ssh besides the key, such as `-o ProxyJump=…`. `None` if it is
@@ -128,7 +138,7 @@ pub struct Identity {
 pub fn ssh_options(cmd: &str, home: &Path) -> Option<Vec<String>> {
     let mut words = cmd.split_whitespace();
     let ssh = words.next().is_some_and(|w| w == "ssh" || w == "/usr/bin/ssh");
-    if !ssh || cmd.contains(|c: char| "\"'\\$`;&|<>(){}*?!#".contains(c) || c.is_control()) {
+    if !ssh || cmd.contains(|c: char| "\"'\\$`;&|<>(){}*?!#".contains(c) || is_no_separator(c)) {
         return None;
     }
     let mut out = vec![];
@@ -144,17 +154,51 @@ pub fn ssh_options(cmd: &str, home: &Path) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Between words, the shell knows only spaces and tabs. Rust would also take other blanks for that, and hanko a harmless
+/// key for the one that git uses.
+fn is_no_separator(c: char) -> bool {
+    c != '\t' && (c.is_control() || c.is_whitespace() && c != ' ')
+}
+
+/// Nothing in it means something to the shell, which could start another program. Only the home folder may be a variable.
+fn is_plain_path(key: &str) -> bool {
+    let rest = ["$HOME/", "${HOME}/"].iter().find_map(|v| key.strip_prefix(v)).unwrap_or(key);
+    !rest.contains(|c: char| "\\$`;&|<>(){}[]*?!#".contains(c))
+}
+
+/// The key that `-i` names. `None` also if hanko cannot say for sure which one the shell makes of it.
 pub fn ssh_key_from_command(cmd: &str) -> Option<String> {
-    let mut it = cmd.split_whitespace();
-    while let Some(tok) = it.next() {
-        if tok == "-i" {
-            return it.next().map(|s| s.trim_matches(['"', '\'']).to_string());
+    if cmd.contains(is_no_separator) {
+        return None;
+    }
+    let mut words = cmd.split_ascii_whitespace();
+    while let Some(w) = words.next() {
+        // ssh would try the keys of both.
+        if w.starts_with("-i") && words.clone().skip(usize::from(w == "-i")).any(|w| w.starts_with("-i")) {
+            return None;
         }
-        if let Some(rest) = tok.strip_prefix("-i").filter(|r| !r.is_empty() && !r.starts_with('-')) {
-            return Some(rest.trim_matches(['"', '\'']).to_string());
-        }
+        let key = match w.strip_prefix("-i") {
+            Some("") => words.next()?,
+            Some(rest) if !rest.starts_with('-') => rest,
+            _ => continue,
+        };
+        let Some(quote) = key.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return (!key.contains(['"', '\'']) && is_plain_path(key)).then(|| key.to_string());
+        };
+        // A blank in the quotes ends the word here, but not for the shell. And in quotes, `~` is no home folder.
+        let inner = key[1..].strip_suffix(quote).filter(|k| !k.contains(['"', '\'']) && !k.starts_with('~'))?;
+        return ((quote == '"' || !inner.contains('$')) && is_plain_path(inner)).then(|| inner.to_string());
     }
     None
+}
+
+/// [`ssh_key_from_command`] if the command is ssh and nothing else. `options`: others, such as `-o ProxyJump=…`, are fine.
+pub fn plain_ssh_key(cmd: &str, home: &Path, options: bool) -> Option<String> {
+    let key = ssh_key_from_command(cmd)?;
+    // `$HOME/…` and quotes around the key do no harm.
+    let rest = cmd.replacen(&format!("\"{key}\""), "KEY", 1).replacen(&format!("'{key}'"), "KEY", 1).replacen(&key, "KEY", 1);
+    let others = ssh_options(&rest, home)?.join(" ").replace("-o IdentitiesOnly=yes", "");
+    (options || others.trim().is_empty()).then_some(key)
 }
 
 /// All keys of one config file (without following its includes), via
@@ -290,8 +334,10 @@ fn plain_gitdir(condition: &str, home: &Path) -> Option<String> {
 
 /// No key, or a plain absolute / `~/` key path hanko can store and write back as it is.
 fn ssh_key_supported(i: &Identity, home: &Path) -> bool {
-    let Some(key) = &i.ssh_key else { return true };
-    let quoted = i.ssh_command.as_deref().is_some_and(|c| c.contains(['"', '\'', '\\']));
+    let command = i.ssh_command.as_deref().unwrap_or_default();
+    // There may be a key that hanko cannot read.
+    let Some(key) = &i.ssh_key else { return !command.split_whitespace().any(|w| w.starts_with("-i")) };
+    let quoted = command.contains(['"', '\'', '\\']);
     let k = paths::tidy_with(key, home);
     !quoted && profiles::is_safe_path(&k) && !k.ends_with('/')
 }
@@ -347,7 +393,9 @@ pub fn build_overview(content: &str, home: &Path, profiles: &[Profile]) -> GitOv
             let plain = plain_gitdir(&r.condition, home);
             // The key must survive `profiles::normalize`, or adopting would fail (or rewrite it).
             let key_ok = identity.as_ref().is_none_or(|i| ssh_key_supported(i, home));
+            let readable = identity.as_ref().is_none_or(|i| [&i.name, &i.email].into_iter().flatten().all(|v| proc::one_line(v) == *v));
             let adoptable = !r.managed
+                && readable
                 && plain.is_some()
                 && exists
                 && r.paths.len() == 1
@@ -367,6 +415,8 @@ pub fn build_overview(content: &str, home: &Path, profiles: &[Profile]) -> GitOv
                     notes.push("Several entries for the same folder. Please merge them by hand.".into());
                 } else if identity.as_ref().is_some_and(|i| i.email.is_none()) {
                     notes.push("The file does not set user.email".into());
+                } else if !readable {
+                    notes.push("The name or email has characters that cannot be seen. Please correct them in the file.".into());
                 } else if !profiles::is_safe_dir(&file) {
                     notes.push("File paths with special characters are not supported".into());
                 } else if !key_ok {
@@ -583,6 +633,29 @@ mod tests {
         let o = build_overview(&content, home, &[]);
         let adoptable: Vec<bool> = o.rules.iter().map(|r| r.adoptable).collect();
         assert_eq!(adoptable, [false, false, false, true], "{:?}", o.rules.iter().map(|r| &r.notes).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn names_a_key_only_if_the_shell_reads_the_same() {
+        let home = Path::new("/h");
+        // A blank that only Rust takes for one, a blank in quotes, `~` in quotes, two quotes in one word.
+        for cmd in ["ssh\u{a0}-i /k", "ssh -i\u{2003}/k", "ssh -i \"/my key\"", "ssh -i '~/k'", "ssh -i /k'x'", "ssh -i '$HOME/k'", "ssh -i /k -i /evil", "ssh -i/k -o IdentitiesOnly=yes -i/evil"] {
+            assert_eq!(ssh_key_from_command(cmd), None, "{cmd}");
+        }
+        // The shell would start something else, or make another path of it.
+        for key in ["~/.ssh/k;/tmp/evil", "/k&/tmp/x", "/k|x", "/k$(/tmp/evil)", "/k`x`", "\"/k$(x)\"", "$OTHER/k", "/k$HOME/", "/k>x", "/k*"] {
+            assert_eq!(ssh_key_from_command(&format!("ssh -i {key}")), None, "{key}");
+            assert_eq!(plain_ssh_key(&format!("ssh -i {key}"), home, true), None, "{key}");
+        }
+        for (key, named) in [("${HOME}/k", "${HOME}/k"), ("\"$HOME/k\"", "$HOME/k"), ("'/k'", "/k")] {
+            assert_eq!(plain_ssh_key(&format!("ssh -i {key}"), home, false).as_deref(), Some(named), "{key}");
+        }
+        assert_eq!(plain_ssh_key("ssh -i /k -o IdentitiesOnly=yes", home, false).as_deref(), Some("/k"));
+        assert_eq!(plain_ssh_key("ssh -i $HOME/k", home, false).as_deref(), Some("$HOME/k"));
+        assert_eq!(plain_ssh_key("ssh -i /k -o ProxyJump=b", home, true).as_deref(), Some("/k"));
+        for cmd in ["/tmp/x -i /k", "ssh -i /k; x", "ssh -i /k -o ProxyJump=b", "sh -c x -i /k"] {
+            assert_eq!(plain_ssh_key(cmd, home, false), None, "{cmd}");
+        }
     }
 
     #[test]

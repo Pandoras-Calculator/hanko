@@ -80,7 +80,8 @@ export function ProfileDetail(props: {
     try {
       const res = await api.deleteProfile(profile.id);
       toast.success(`“${profile.name}” removed from hanko`, {
-        description: res.restored ? `The folder uses your own rule with ${profile.configFile} again, as before hanko.` : undefined,
+        description: res.restored ? `The folder uses your own rule with ${profile.configFile} again, as before hanko.`
+          : res.backup ? `Its identity file had settings of your own. Backup: ${res.backup}` : undefined,
       });
       if (res.warning) toast.warning(res.warning, { duration: Infinity });
       props.onDeleted();
@@ -148,6 +149,7 @@ export function ProfileDetail(props: {
     const s = await run(() => api.authLogout(profile.id), "Could not sign out");
     if (s) {
       toast.success(`Signed out of ${cli} in “${profile.name}”`);
+      if (s.warning) toast.warning(s.warning, { duration: Infinity });
       onLoggedIn(s);
     }
   };
@@ -208,6 +210,19 @@ export function ProfileDetail(props: {
                   icon={<FolderIcon />}
                   title="Folder not found"
                   text="If you moved or renamed it, choose the new folder below under Settings. Until then, its repos use your default identity."
+                />
+              )}
+              {profile.behindLink && (
+                <StatusRow
+                  state="warn"
+                  icon={<FolderIcon />}
+                  title="The folder is a link"
+                  text={
+                    <>
+                      It leads to <span className="font-mono">{profile.behindLink}</span>. Git goes by that folder, so editors and other apps may not get the identity. Choose it
+                      below under Settings.
+                    </>
+                  }
                 />
               )}
               {(profile.exists || !profile.applied) && (

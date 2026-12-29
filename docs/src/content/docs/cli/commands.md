@@ -37,7 +37,7 @@ Shows all folders with identity, SSH key and sign-in, followed by the identity t
 |---|---|
 | `--offline` | Skip asking glab/gh for the sign-in status and skip the look for a new version (faster) |
 
-If a newer hanko is available, the last line says so. See [Updates](../../more/security/#updates) for what hanko asks and how to turn it off.
+If a newer hanko is available, the last line says so. See [`hanko upgrade`](#hanko-upgrade-update) for what hanko asks and how to turn it off.
 
 ```txt title="One folder in the overview"
   ● work    ~/code/work/
@@ -53,7 +53,7 @@ Shows a short list of the folders hanko manages.
 ### `hanko which [path]`
 
 Shows which identity applies at a path, or in the current folder if you leave it out. It also tells you whether the identity comes from a
-hanko folder, a rule of your own, the repo itself or your default identity. Inside a repo, Git itself answers. Elsewhere, the last
+hanko folder, a rule of your own, the repo itself or your default identity, and whether the repo replaces a part of it. Inside a repo, Git itself answers. Elsewhere, the last
 matching rule counts.
 
 ## Manage folders
@@ -104,6 +104,7 @@ If that would take the effect from one of your own rules, hanko changes nothing 
 ### `hanko remove <folder>` (`rm`)
 
 Removes a folder from hanko. Its rule and identity file go away, and glab/gh is signed out for the folder. Your repos and SSH keys stay.
+If you added settings of your own to the identity file, hanko makes a backup of it first.
 If you had adopted the folder, your own rule comes back. `-y`/`--yes` skips the confirmation.
 
 ### `hanko link [<folder> <path>]`
@@ -123,7 +124,7 @@ Nothing changes on disk.
 ### `hanko login <folder>`
 
 Signs in to glab or gh for this folder only. The token you enter stays hidden. Before glab or gh sees it, hanko asks the server who it
-belongs to ([token check](../../more/security/#token-check)).
+belongs to. If the server rejects the token, nothing changes.
 
 | Option | |
 |---|---|
@@ -149,9 +150,10 @@ and `--copy` copies the public key to the clipboard.
 Checks that everything in the folder works, by asking the tools themselves. Without a folder, it checks the one you are in.
 
 - `git config user.email` in the folder or the first repo inside it
-- The email and the SSH key in all other repos, up to three levels deep. If a repo sets its own (`user.email`, `author.email`,
-  `committer.email` or `core.sshCommand`), or a rule of
+- The name, the email and the SSH key in all other repos and worktrees, up to three levels deep. If a repo sets its own (`user`, `author` or
+  `committer` with `name` or `email`, or `core.sshCommand`), or a rule of
   your own does, Git does not use the folder's there, and hanko names the repo. This is a warning, so the exit code stays `0`
+- Repos that could not be checked, and worktrees whose main repo is in another folder
 - Whether the folder, its linked folders and the file of the SSH key exist
 - The account of the sign-in, and the permissions of its token if the server names them
 - Whether variables such as `GIT_AUTHOR_EMAIL` or `GIT_SSH_COMMAND` replace the identity in this terminal
@@ -197,9 +199,13 @@ startup files of zsh and bash. See [glab and gh per folder](../../concepts/glab-
 
 Installs the newest version with Homebrew (`brew update`, then `brew upgrade` for hanko only) and renews the glab/gh wrappers if you use
 them. If the app is open, close it and open it again afterwards. If you did not install hanko with Homebrew, the command changes nothing and
-shows the release page. After a plain `brew upgrade`, `hanko` renews the wrappers the next time you run it.
+shows the release page. After a plain `brew upgrade`, `hanko` renews the wrappers the next time you run it, or `gh` and `glab` do it within a day.
 
-If your version has a serious security problem, `gh` and `glab` are [blocked until you update](../../more/security/#if-your-version-is-not-safe).
+To find new versions, hanko reads its public Homebrew formula from `raw.githubusercontent.com`, at most once a day: when you run `hanko` in a
+terminal, open the app, or use `gh` or `glab` through hanko's wrappers, also in scripts and coding agents. The request contains nothing about you,
+but GitHub sees your IP address. To turn this off, set `HANKO_NO_UPDATE_CHECK=1`.
+
+If your version has a serious security problem, `gh` and `glab` stop with an error until you update. Commits and Git over SSH keep working.
 
 | Option | |
 |---|---|

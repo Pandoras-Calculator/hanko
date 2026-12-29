@@ -30,11 +30,21 @@ pub fn read_untrusted(path: &Path) -> Option<String> {
 /// Writes via temp file + rename in the same directory. Keeps the existing
 /// file's permissions, defaults to 0644 for new files.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
+    write_with_mode(path, contents, 0o644)
+}
+
+/// [`write_atomic`], but a new file is only for the user.
+pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
+    write_with_mode(path, contents, 0o600)
+}
+
+/// [`write_atomic`] with the permissions of a new file.
+pub fn write_with_mode(path: &Path, contents: &[u8], new: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let path = resolve_target(path);
     let dir = path.parent().ok_or_else(|| format!("No parent folder: {}", path.display()))?;
     fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let mode = fs::metadata(&path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
+    let mode = fs::metadata(&path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(new);
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Unique per write (process, counter), so concurrent writes of the same file, even from
     // threads of one process, never share or delete each other's temp file.

@@ -14,6 +14,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// Tokens that would win over the folder's.
+pub(crate) const VARIABLES: [&str; 4] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+
 #[derive(Debug, Deserialize)]
 struct StatusJson {
     #[serde(default)]
@@ -119,6 +122,7 @@ pub fn status(cfg: &Cfg, host: &str) -> Result<AuthStatus, String> {
 
 /// Status with `token` (a folder's own) handed to gh through the environment.
 pub fn status_as(cfg: &Cfg, host: &str, token: Option<&str>) -> Result<AuthStatus, String> {
+    cfg.check(Forge::Github, host)?;
     let gh = paths::resolve_bin("gh")?;
     let mut env = cfg.env(Forge::Github);
     if let Some(t) = token {
@@ -167,6 +171,7 @@ pub fn login(cfg: &Cfg, host: &str, token: &str) -> Result<LoginResult, String> 
 /// accepted it. If gh does not accept it, the previous token comes back.
 pub fn login_folder(cfg: &Cfg, profile_id: &str, label: &str, host: &str, token: &str) -> Result<LoginResult, String> {
     let gh = paths::resolve_bin("gh")?;
+    cfg.check(Forge::Github, host)?;
     let mut previous = keychain::read(profile_id)?;
     keychain::store(profile_id, label, token)?;
     let result = (|| {
@@ -228,6 +233,7 @@ fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
 /// The token gh has stored for `user` (or the active account), and whether gh keeps renewing
 /// it: gh then says so on stderr. The caller wipes it.
 pub fn token(cfg: &Cfg, host: &str, user: Option<&str>) -> Result<(String, bool), String> {
+    cfg.check(Forge::Github, host)?;
     let gh = paths::resolve_bin("gh")?;
     let mut args = vec!["auth", "token", "--hostname", host];
     if let Some(u) = user {
@@ -249,6 +255,7 @@ pub fn token(cfg: &Cfg, host: &str, user: Option<&str>) -> Result<(String, bool)
 /// it. `revoke: false` prevents that, for a token a folder still uses.
 pub fn logout(cfg: &Cfg, host: &str, user: &str, revoke: bool) -> Result<(), String> {
     forge::validate_login(user)?;
+    cfg.check(Forge::Github, host)?;
     let gh = paths::resolve_bin("gh")?;
     let args = ["auth", "logout", "--hostname", host, "--user", user, "--no-revoke"];
     let run = |args: &[&str]| proc::run_env(&gh, args, None, Duration::from_secs(20), &cfg.env(Forge::Github));
