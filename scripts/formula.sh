@@ -6,7 +6,7 @@ set -eu
 version=$1 arm=$2 intel=$3
 # The oldest version without a serious security problem, e.g. 0.7.3. Older ones block gh and glab until people
 # update (see update.rs). Empty: none. Keep it in later releases, for people who skip some.
-minimum_safe=0.7.1
+minimum_safe=0.8.0
 base=${BASE_URL:-https://github.com/Pandoras-Calculator/hanko/releases/download/v$version}
 for sha in "$arm" "$intel"; do
   case "$sha" in *[!0-9a-f]*) echo "not a sha256: $sha" >&2; exit 1 ;; esac
