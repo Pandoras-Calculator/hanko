@@ -90,7 +90,7 @@ for sure which key the command uses. Invisible characters are shown as `<U+200B>
 | `link` | A list of mate companions with `path`, `folder`, `suggested`, `linkedFrom`, `clear`, `registered` and `optedOut` |
 | `unlink` | `path` and `folder` |
 | `login` | `status` (the sign-in), `removedGlobal`, `warning` and `scopes` (the permissions of the token, `null` if the server does not name them) |
-| `logout` | The sign-in and `warning`, for example if a token stays in the keychain, or `null` |
+| `logout` | The sign-in and `warning`, if a token from an older version may still be in the keychain, or `null` |
 | `key` | `folder`, `path` and `publicKey` |
 | `check` | `overall`, `testRepo` and `checks`, each with `id` (`email`, `repos`, `ssh` or `cli`; `repos` is left out if the folder is not active or has no repo), `label`, `level` (`ok`, `skip`, `warn` or `fail`) and `message` |
 | `check --all` | `overall` and `folders`: for each folder what `check` prints, and its short name as `folder` |

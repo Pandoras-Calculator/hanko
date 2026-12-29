@@ -1,14 +1,12 @@
-//! GitLab via `glab` (checked against 1.135).
+//! GitLab via `glab` (checked against 1.141).
 //!
-//! glab stores tokens in the macOS keychain by default; there is no
-//! `--use-keyring` flag (only `--insecure-storage` to opt out).
-//! Caveats: glab exits 0 and stores the token even if the API rejects it, so
-//! `forge::check_token` asks the server first. And glab keeps one keychain
-//! entry per server (`glab:<host>`), shared by every config directory.
+//! glab stores tokens in the macOS keychain, one entry per server (`glab:<host>`), whatever the
+//! configuration. Only the global sign-in uses that. Folders have a token of their own ([`crate::keychain`]).
 
-use crate::forge::{self, Account, AuthStatus, Cfg, Forge, LoginResult};
-use crate::{paths, proc};
+use crate::forge::{self, Account, AuthStatus, Cfg, Forge};
+use crate::{fsutil, paths, proc, wrapper};
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 /// Account name of a login whose token glab has, but could not check (server down, token expired).
@@ -62,20 +60,12 @@ pub fn parse_status(host: &str, exit_ok: bool, output: &str) -> AuthStatus {
 }
 
 pub fn status(cfg: &Cfg, host: &str) -> Result<AuthStatus, String> {
-    cfg.check(Forge::Gitlab, host)?;
     let glab = paths::resolve_bin("glab")?;
     let out = proc::run_env(&glab, &["auth", "status", "--hostname", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
     if out.timed_out {
         return Err("glab auth status timed out".into());
     }
     Ok(parse_status(host, out.success(), &out.combined()))
-}
-
-/// A sign-in that hanko does not ask glab about. `user`: from glab's file, empty if it names none.
-pub(crate) fn unchecked(host: &str, user: &str) -> AuthStatus {
-    let name = (!user.is_empty()).then(|| proc::short(user, 100));
-    let account = Account { login: name.clone().unwrap_or_else(|| UNKNOWN.into()), active: true, ok: false, shared: true, expires: false };
-    AuthStatus { forge: Forge::Gitlab, host: host.to_string(), authenticated: false, refused: false, user: name, accounts: vec![account], lines: vec![] }
 }
 
 /// `glab auth status` without `--hostname`: one block per configured host,
@@ -148,42 +138,6 @@ pub fn status_all(cfg: &Cfg) -> Result<Vec<AuthStatus>, String> {
     Ok(all)
 }
 
-/// Stores a token `forge::check_token` has accepted. No rollback if the
-/// status check fails afterwards: the keychain entry may be another
-/// folder's too, and the token is known to be valid.
-pub fn login(cfg: &Cfg, host: &str, token: &str) -> Result<LoginResult, String> {
-    // A server that someone put there must not get the new token. The folder's old entry is replaced anyway.
-    if cfg.check(Forge::Gitlab, host).is_err() {
-        let before: Vec<_> = config_files(cfg).into_iter().filter_map(|f| std::fs::read(&f).ok().map(|text| (f, text))).collect();
-        forget(cfg, host)?;
-        if let Err(e) = cfg.check(Forge::Gitlab, host) {
-            // The setting is outside the entry, which was not to blame.
-            for (file, text) in before {
-                crate::fsutil::write_atomic(&file, &text)?;
-            }
-            return Err(e);
-        }
-    }
-    let out = forge::run_login(
-        "glab",
-        &["auth", "login", "--hostname", host, "--git-protocol", "ssh", "--stdin"],
-        token,
-        &cfg.env(Forge::Gitlab),
-    )?;
-    let warning = forge::plaintext_warning("glab", &config_files(cfg), token);
-    let st = status(cfg, host)?;
-    if !st.authenticated {
-        let lines: Vec<String> = st.lines.iter().map(|l| forge::redact(l, token)).collect();
-        return Err(format!(
-            "glab reports no valid sign-in after signing in\n{host} accepted the token before. Please run the checks, or sign in again.{}glab auth login:\n{}\n\nglab auth status:\n{}",
-            forge::DETAILS,
-            forge::redact(&out.combined(), token),
-            lines.join("\n")
-        ));
-    }
-    Ok(LoginResult { status: st, warning, scopes: None })
-}
-
 /// Why GitLab refused the token (HTTP `code`, response `body`), in words the
 /// user can act on: a title line, an explanation, then (after
 /// `forge::DETAILS`) the server's answer for copying.
@@ -234,7 +188,6 @@ pub(crate) fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
 }
 
 fn config_value(cfg: &Cfg, host: &str, key: &str) -> Result<String, String> {
-    cfg.check(Forge::Gitlab, host)?;
     let glab = paths::resolve_bin("glab")?;
     let mut out = proc::run_env(&glab, &["config", "get", key, "--host", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
     let value = out.stdout.trim().to_string();
@@ -260,7 +213,6 @@ pub fn is_oauth(cfg: &Cfg, host: &str) -> Result<bool, String> {
 }
 
 pub fn logout(cfg: &Cfg, host: &str) -> Result<AuthStatus, String> {
-    cfg.check(Forge::Gitlab, host)?;
     let glab = paths::resolve_bin("glab")?;
     let out = proc::run_env(&glab, &["auth", "logout", "--hostname", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
     if !out.success() {
@@ -284,15 +236,167 @@ pub fn remove(cfg: &Cfg, host: &str) -> Result<(), String> {
     forget(cfg, host)
 }
 
-/// Drops the host from glab's config only; the keychain entry stays (for
-/// another config that still uses it).
+/// Drops the host from glab's config only.
 pub fn forget(cfg: &Cfg, host: &str) -> Result<(), String> {
     forge::forget_host(&config_files(cfg), Some("hosts"), host)
+}
+
+const START: &str = "git_protocol: ssh\n";
+
+/// glab's settings name a server. glab looks in the keychain for the token of each of them.
+pub(crate) fn names_servers(config: &str) -> bool {
+    config.lines().skip_while(|l| l.trim_end() != "hosts:").skip(1).find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).is_some_and(|l| l.starts_with([' ', '\t']))
+}
+
+/// Without the servers and their settings.
+fn without_servers(config: &str) -> String {
+    let rest = forge::without_yaml_key(config, None, "hosts").unwrap_or_else(|| config.into());
+    rest.lines().filter(|l| !l.starts_with("hosts:")).map(|l| format!("{l}\n")).collect()
+}
+
+/// Makes sure that the configuration in `dir` names the server of a folder that is signed in, and no other: glab would look for a global
+/// sign-in there. Without a server: that it is there at all,
+/// or glab writes one that names gitlab.com. glab refuses files others can read.
+pub(crate) fn note_server(dir: &Path, host: Option<&str>) -> Result<(), String> {
+    let file = dir.join("config.yml");
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let others: Vec<String> = host.map_or(vec![], |host| wrapper::servers(&old).into_iter().filter(|s| s != host).collect());
+    let old = others.iter().try_fold(old.clone(), |text, other| forge::without_yaml_key(&text, Some("hosts"), other)).unwrap_or(old);
+    let new = match host {
+        Some(host) if forge::without_yaml_key(&old, Some("hosts"), host).is_none() => {
+            format!("{}hosts:\n    {host}:\n        git_protocol: ssh\n", without_servers(if old.is_empty() { START } else { &old }))
+        }
+        None if old.is_empty() => START.into(),
+        Some(_) if !others.is_empty() => old,
+        _ => return Ok(()),
+    };
+    fsutil::write_private(&file, new.as_bytes())
+}
+
+/// `ssh` or `https` for git operations of glab. The configuration names the server already, see [`note_server`].
+pub(crate) fn set_git_protocol(cfg: &Cfg, host: &str, protocol: &str) -> Result<(), String> {
+    let glab = paths::resolve_bin("glab")?;
+    let out = proc::run_env(&glab, &["config", "set", "git_protocol", protocol, "--host", host], None, Duration::from_secs(20), &cfg.env(Forge::Gitlab))?;
+    if out.success() { Ok(()) } else { Err(format!("glab config set git_protocol failed{}{}", forge::DETAILS, out.combined())) }
+}
+
+const REGISTRIES: &str = "container_registry_domains";
+
+/// The addresses of the container registry of `host`: those in glab's configuration, otherwise what `glab auth login` suggests.
+pub(crate) fn registries(config: &str, host: &str) -> Vec<String> {
+    match own_registries(config, host) {
+        own if !own.is_empty() => own,
+        _ if host.contains(':') => vec![host.into(), format!("registry.{host}")],
+        _ => vec![host.into(), format!("{host}:443"), format!("registry.{host}")],
+    }
+}
+
+fn own_registries(config: &str, host: &str) -> Vec<String> {
+    let mut server = (0, false);
+    let mut set = String::new();
+    for s in wrapper::settings(config).into_iter().skip_while(|s| s.indent > 0 || s.key != "hosts").skip(1).take_while(|s| s.indent > 0) {
+        if server.0 == 0 || s.indent <= server.0 {
+            server = (s.indent, s.key.eq_ignore_ascii_case(host));
+        } else if server.1 && s.key == REGISTRIES {
+            set = s.value;
+        }
+    }
+    set.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect()
+}
+
+/// Writes the registries of `host` into the configuration in `dir`, for `glab auth configure-docker`. Its server is there already, see [`note_server`].
+pub(crate) fn note_registries(dir: &Path, host: &str) -> Result<(), String> {
+    let file = dir.join("config.yml");
+    let old = std::fs::read_to_string(&file).map_err(|e| format!("Could not read glab's settings: {e}"))?;
+    if !own_registries(&old, host).is_empty() {
+        return Ok(());
+    }
+    let list = registries(&old, host).join(",");
+    // An empty entry would be there twice.
+    let lines: Vec<&str> = old.lines().filter(|l| !l.trim_start().starts_with(REGISTRIES)).collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let is_server = |l: &str| indent(l) > 0 && l.trim().strip_suffix(':').is_some_and(|k| k.trim_matches(['"', '\'']).eq_ignore_ascii_case(host));
+    let at = lines.iter().position(|l| is_server(l)).ok_or("glab's settings do not name the server of this folder.")?;
+    let inside = lines[at + 1..].iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).map_or(0, |l| indent(l));
+    let depth = if inside > indent(lines[at]) { inside } else { indent(lines[at]) + 4 };
+    let entry = format!("{}{REGISTRIES}: \"{list}\"", " ".repeat(depth));
+    let new: String = [&lines[..=at], &[entry.as_str()], &lines[at + 1..]].concat().iter().map(|l| format!("{l}\n")).collect();
+    fsutil::write_private(&file, new.as_bytes())
+}
+
+/// Takes all servers out, with what glab knows about them.
+pub(crate) fn forget_servers(dir: &Path) -> Result<(), String> {
+    let file = dir.join("config.yml");
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    if names_servers(&old) { fsutil::write_private(&file, without_servers(&old).as_bytes()) } else { Ok(()) }
+}
+
+/// Takes the account for `host` out, but none of the settings. The token of the folder is hanko's now.
+pub(crate) fn forget_account(dir: &Path) -> Result<(), String> {
+    let file = dir.join("config.yml");
+    let Ok(old) = std::fs::read_to_string(&file) else { return Ok(()) };
+    let is_account = |l: &str| l.starts_with(' ') && l.trim().split_once(':').is_some_and(|(key, _)| matches!(key, "user" | "token" | "use_keyring" | "is_oauth2") || key.starts_with("oauth2_"));
+    let new: String = old.lines().filter(|l| !is_account(l)).map(|l| format!("{l}\n")).collect();
+    fsutil::write_private(&file, new.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folders_configuration_names_its_registries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.yml");
+        let noted = |text: &str, host: &str| {
+            std::fs::write(&file, text).unwrap();
+            note_registries(tmp.path(), host).unwrap();
+            let once = std::fs::read_to_string(&file).unwrap();
+            note_registries(tmp.path(), host).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), once);
+            once
+        };
+        let line = "container_registry_domains: \"git.x,git.x:443,registry.git.x\"\n";
+        assert_eq!(noted("hosts:\n    git.x:\n        git_protocol: ssh\neditor: vim\n", "git.x"), format!("hosts:\n    git.x:\n        {line}        git_protocol: ssh\neditor: vim\n"));
+        assert_eq!(noted("hosts:\n  git.x:\n    # mine\n    user: a\n", "git.x"), format!("hosts:\n  git.x:\n    {line}    # mine\n    user: a\n"));
+        assert_eq!(noted("hosts:\n    git.x:\neditor: vim\n", "git.x"), format!("hosts:\n    git.x:\n        {line}editor: vim\n"));
+        for empty in ["container_registry_domains:", "container_registry_domains: \"\"", "container_registry_domains: ''"] {
+            assert_eq!(noted(&format!("hosts:\n    git.x:\n        {empty}\n"), "git.x"), format!("hosts:\n    git.x:\n        {line}"));
+        }
+        let own = "hosts:\n    git.x:\n        container_registry_domains: git.x:5050\n";
+        assert_eq!(noted(own, "git.x"), own);
+        let long = "hosts:\n    git.x:\n        container_registry_domains:\n            git.x:5050,\n            reg.x\n        user: a\n";
+        assert_eq!((noted(long, "git.x"), registries(long, "git.x")), (long.into(), vec!["git.x:5050".to_string(), "reg.x".into()]));
+        assert_eq!(registries("", "git.x:8443"), ["git.x:8443", "registry.git.x:8443"]);
+    }
+
+    #[test]
+    fn a_folders_configuration_names_its_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read = || std::fs::read_to_string(tmp.path().join("config.yml")).unwrap();
+        note_server(tmp.path(), None).unwrap();
+        assert!(read() == START && !names_servers(START));
+        note_server(tmp.path(), Some("git.x")).unwrap();
+        let named = "git_protocol: ssh\nhosts:\n    git.x:\n        git_protocol: ssh\n";
+        assert!(read() == named && names_servers(named));
+        // Another server goes, the user's settings stay, also those of the server.
+        note_server(tmp.path(), Some("git.y")).unwrap();
+        assert_eq!(read(), named.replace("git.x", "git.y"));
+        let own = "editor: vim\nhosts:\n    git.y:\n        user: mara\n        use_keyring: \"true\"\n        ssh_host: ssh.y\ncheck_update: false\n";
+        std::fs::write(tmp.path().join("config.yml"), own).unwrap();
+        note_server(tmp.path(), Some("git.y")).unwrap();
+        assert_eq!(read(), own);
+        std::fs::write(tmp.path().join("config.yml"), own.replace("    git.y:", "    GitLab.com:\n        git_protocol: ssh\n    git.y:")).unwrap();
+        note_server(tmp.path(), Some("git.y")).unwrap();
+        assert_eq!(read(), own);
+        forget_account(tmp.path()).unwrap();
+        assert_eq!(read(), "editor: vim\nhosts:\n    git.y:\n        ssh_host: ssh.y\ncheck_update: false\n");
+        forget_servers(tmp.path()).unwrap();
+        assert_eq!(read(), "editor: vim\ncheck_update: false\n");
+        std::fs::write(tmp.path().join("config.yml"), "hosts: {}\n").unwrap();
+        note_server(tmp.path(), Some("git.x")).unwrap();
+        assert_eq!(read(), "hosts:\n    git.x:\n        git_protocol: ssh\n");
+    }
 
     #[test]
     fn parses_not_authenticated() {

@@ -1,11 +1,11 @@
 // For the tests in the VM: one local server plays all servers and notes who gets which token.
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 
 const HOSTS = ["github.com", "api.github.com", "github.localhost", "api.github.localhost", "gitlab.com", "git.test", "evil.test"];
-export const TOKENS = { github: "made-up-github-token", gitlab: "made-up-gitlab-token", terminal: "made-up-terminal-token", refused: "made-up-refused-token" };
+export const TOKENS = { github: "made-up-github-token", gitlab: "made-up-gitlab-token", second: "made-up-second-token", terminal: "made-up-terminal-token", refused: "made-up-refused-token" };
 
 /* ---------- the servers ---------- */
 
@@ -44,7 +44,8 @@ function answer(scheme, port) {
       if (seen.at(-1).token === "refused") return res.writeHead(401).end('{"message":"401 Unauthorized"}');
       res.setHeader("content-type", "application/json");
       res.setHeader("x-oauth-scopes", "repo, read:org");
-      const me = { id: 1, login: "mara", username: "mara", name: "Mara", scopes: ["api", "write_repository"] };
+      const name = seen.at(-1).token === "second" ? "work" : "mara";
+      const me = { id: 1, login: name, username: name, name: "Mara", scopes: ["api", "write_repository"] };
       res.end(JSON.stringify(req.url.includes("graphql") ? { data: { viewer: { login: me.login } } } : me));
     });
   };
@@ -74,6 +75,37 @@ export function run(command, args, { dir = "/", env = {}, input = "" } = {}) {
     p.on("close", (code) => done({ code, out, err, seen: [...seen] }));
   });
 }
+
+/* ---------- the programs ---------- */
+
+for (const tool of ["gh", "glab", "hanko"]) {
+  copyFileSync(`/e2e/${tool}`, `/usr/local/bin/${tool}`);
+  chmodSync(`/usr/local/bin/${tool}`, 0o755);
+}
+const KEYCHAIN = "/var/keychain.json";
+const ARGUMENTS = "/var/security.log";
+writeFileSync(KEYCHAIN, "{}");
+writeFileSync(ARGUMENTS, "");
+/** What is in the keychain, as `<service> <account>`: token. */
+export const keychain = () => JSON.parse(readFileSync(KEYCHAIN, "utf8"));
+export const keep = (entries) => writeFileSync(KEYCHAIN, JSON.stringify({ ...keychain(), ...entries }));
+/** All arguments that the tool for the keychain ever got. Other programs could read them. */
+export const securityArguments = () => readFileSync(ARGUMENTS, "utf8");
+// That tool of the Mac, as far as hanko uses it. 44: no such entry.
+writeFileSync("/usr/bin/security", `#!/usr/local/bin/node
+const fs = require("node:fs");
+let args = process.argv.slice(2);
+fs.appendFileSync("${ARGUMENTS}", args.join(" ") + "\\n");
+if (args[0] === "-i") args = fs.readFileSync(0, "utf8").trim().match(/"[^"]*"|\\S+/g);
+const keys = JSON.parse(fs.readFileSync("${KEYCHAIN}", "utf8"));
+const value = (flag) => args[args.indexOf(flag) + 1];
+const id = value("-s") + " " + value("-a");
+if (args[0] === "add-generic-password") keys[id] = Buffer.from(value("-X"), "hex").toString();
+else if (!(id in keys)) process.exit(44);
+else if (args[0] === "delete-generic-password") delete keys[id];
+else if (args.includes("-w")) console.log(keys[id]);
+if (args[0] !== "find-generic-password") fs.writeFileSync("${KEYCHAIN}", JSON.stringify(keys));
+`, { mode: 0o755 });
 
 /* ---------- the checks ---------- */
 

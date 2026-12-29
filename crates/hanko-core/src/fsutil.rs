@@ -73,6 +73,13 @@ pub fn write_with_mode(path: &Path, contents: &[u8], new: u32) -> Result<(), Str
     result.map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
+/// Creates `dir` if it is missing, only for the user.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// Both paths lead to the same file, for example because the disk ignores upper and lower case.
 pub fn is_one_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;

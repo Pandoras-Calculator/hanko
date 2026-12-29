@@ -6,7 +6,7 @@
 //! numbers; what gets installed is up to Homebrew, which checks the archive's checksum.
 //!
 //! The formula can also name the oldest version without a serious security problem. If this one is
-//! older, the file [`BLOCKED`] stops the wrappers for gh and glab that are older, too, until hanko is updated.
+//! older, the file [`BLOCKED`] stops the wrappers for gh and glab until hanko is updated.
 
 use crate::{cliscope, fsutil, paths, proc};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 /// Remembers the last answer, in the data folder.
 pub const STATE: &str = "update.json";
-/// In the data folder while this version is unsafe: the oldest safe one. The wrappers compare it with the version that wrote them.
+/// In the data folder while this version is unsafe: the oldest safe one.
 pub const BLOCKED: &str = "blocked";
 /// In the data folder: held while a wrapper's look runs, see [`lock`].
 pub const LOCK: &str = "update.lock";
@@ -26,8 +26,7 @@ pub const OPT_OUT: &str = "HANKO_NO_UPDATE_CHECK";
 
 const FORMULA_URL: &str = "https://raw.githubusercontent.com/Pandoras-Calculator/homebrew-tap/HEAD/Formula/hanko.rb";
 const FORMULA: &str = "pandoras-calculator/tap/hanko";
-/// The wrappers use it, too: they start a look only when one is due.
-pub(crate) const DAY: u64 = 24 * 60 * 60;
+const DAY: u64 = 24 * 60 * 60;
 /// After a failed attempt (offline): not on every call, but well before the next day.
 const RETRY: u64 = 60 * 60;
 
@@ -93,6 +92,22 @@ struct State {
     latest: Option<String>,
 }
 
+impl State {
+    fn read(data_dir: &Path) -> Self {
+        fsutil::read_untrusted(&data_dir.join(STATE)).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    /// Further away than a day: the clock was wrong back then.
+    fn is_due(&self) -> bool {
+        let now = now();
+        self.next <= now || self.next > now + DAY
+    }
+}
+
+fn is_turned_off() -> bool {
+    std::env::var_os(OPT_OUT).is_some_and(|v| !v.is_empty())
+}
+
 /// Asks now. The second value says why the wrappers could not be blocked (or freed): no reason not to update.
 pub fn check(data_dir: &Path) -> Result<(Update, Result<(), String>), String> {
     let newest = fetch(Duration::from_secs(20))?;
@@ -112,23 +127,37 @@ fn note(data_dir: &Path, newest: &Newest) -> Result<(), String> {
 /// keeps quiet about errors. `None` if there is nothing newer.
 pub fn hint(data_dir: &Path) -> Option<Update> {
     // Without a data folder there is nowhere to remember the answer, and hanko is not in use.
-    if std::env::var_os(OPT_OUT).is_some_and(|v| !v.is_empty()) || !data_dir.is_dir() {
+    if is_turned_off() || !data_dir.is_dir() {
         return None;
     }
-    let state: State = fsutil::read_untrusted(&data_dir.join(STATE)).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let state = State::read(data_dir);
     let latest = state.latest.as_deref().and_then(Version::parse);
-    let now = now();
-    // Further away than a day: the clock was wrong back then.
-    if state.next <= now || state.next > now + DAY {
+    if state.is_due() {
         if let Ok(new) = fetch(Duration::from_secs(3)) {
             if let Err(e) = note(data_dir, &new) {
                 eprintln!("hanko: {e}");
             }
             return Some(Update::new(data_dir, new.version, new.is_current_unsafe())).filter(|u| u.available);
         }
-        remember(data_dir, now + RETRY, latest);
+        remember(data_dir, now() + RETRY, latest);
     }
     Some(Update::new(data_dir, latest?, is_unsafe(data_dir))).filter(|u| u.available)
+}
+
+/// Once a day, a wrapper has hanko look for a newer version in the background: on a Mac where only scripts and coding
+/// agents work, nothing else would. It must neither get a token nor hold on to anything of the caller, who may wait until
+/// every copy of an output is closed. So a shell closes them all, and starts hanko's own link, never a `hanko` from `PATH`.
+pub(crate) fn look_in_background(data_dir: &Path) {
+    let hanko = data_dir.join("bin/hanko");
+    if is_turned_off() || !hanko.exists() || !State::read(data_dir).is_due() {
+        return;
+    }
+    let mut shell = Command::new("/bin/sh");
+    shell.args(["-c", r#"("$0" shell look "$1" 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &)"#]).arg(hanko).arg(data_dir).current_dir("/");
+    for var in crate::glab::VARIABLES.iter().chain(&crate::gh::VARIABLES) {
+        shell.env_remove(var);
+    }
+    let _ = shell.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// For a look that a wrapper starts: many can start at once, and only one may ask. `None` if another one is
@@ -153,6 +182,12 @@ fn remember(data_dir: &Path, next: u64, latest: Option<Version>) {
 /// The oldest safe version, if this one is older.
 fn unsafe_below(data_dir: &Path) -> Option<Version> {
     fsutil::read_untrusted(&data_dir.join(BLOCKED)).and_then(|s| Version::parse(s.trim())).filter(|v| *v > Version::current())
+}
+
+/// The wrappers must not start gh and glab with this version. Not either if the file does not say a version.
+pub(crate) fn stops_wrappers(data_dir: &Path) -> bool {
+    let file = data_dir.join(BLOCKED);
+    file.exists() && fsutil::read_untrusted(&file).and_then(|s| Version::parse(s.trim())).is_none_or(|oldest| oldest > Version::current())
 }
 
 /// This version has a serious security problem, as far as hanko remembers. Asks nobody.

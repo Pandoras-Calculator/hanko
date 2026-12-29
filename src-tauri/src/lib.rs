@@ -221,7 +221,7 @@ async fn auth_logout(app: tauri::AppHandle, profile_id: String) -> Result<Folder
 async fn open_token_page(app: tauri::AppHandle, forge: Forge, host: String) -> Result<(), String> {
     blocking(app, move |_| {
         let host = hanko_core::profiles::validate_host(&host)?;
-        forge::open_token_page(forge, &host)
+        forge::open_token_page(forge, &host, "")
     })
     .await
 }

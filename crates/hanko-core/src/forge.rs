@@ -3,7 +3,7 @@
 //!
 //! Tokens are only ever passed on stdin, never as arguments, never logged or
 //! written to a file by this app, and wiped after use. One exception to "no
-//! env vars": gh gets a folder's own token as `GH_TOKEN` (see [`crate::keychain`]);
+//! env vars": gh and glab get the token of the folder in one (see [`crate::wrapper`]);
 //! only the same user (who can read the keychain entry anyway) and root can
 //! read a process's environment. Before
 //! anything is stored or changed, `check_token` asks the server whether the
@@ -47,15 +47,19 @@ impl Forge {
             Forge::Github => "successfully authenticated",
         }
     }
-    pub fn token_page_url(self, host: &str) -> String {
-        match self {
-            Forge::Gitlab => format!(
-                "https://{host}/-/user_settings/personal_access_tokens?name=hanko&scopes=api,write_repository"
-            ),
-            Forge::Github => {
-                format!("https://{host}/settings/tokens/new?description=hanko&scopes=repo,read:org,gist")
+    /// The page for creating a token, with the permissions filled in. `more`: further ones, see [`are_scopes`].
+    pub fn token_page_url(self, host: &str, more: &str) -> String {
+        let (page, usual) = match self {
+            Forge::Gitlab => ("-/user_settings/personal_access_tokens?name", "api,write_repository"),
+            Forge::Github => ("settings/tokens/new?description", "repo,read:org,gist"),
+        };
+        let mut scopes: Vec<&str> = usual.split(',').collect();
+        for scope in more.split(',').filter(|s| !s.is_empty()) {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
             }
         }
+        format!("https://{host}/{page}=hanko&scopes={}", scopes.join(","))
     }
 }
 
@@ -65,8 +69,7 @@ pub struct Account {
     pub login: String,
     pub active: bool,
     pub ok: bool,
-    /// The token is in glab/gh's shared keychain entry (or their config file),
-    /// not handed over through the environment from hanko's own entry.
+    /// The token is in the keychain entry of glab or gh themselves (or their config file), not in hanko's own.
     pub shared: bool,
     /// The CLI keeps renewing this token (browser login), so a copy soon stops working.
     #[serde(skip)]
@@ -102,6 +105,19 @@ impl AuthStatus {
         }
     }
 
+    /// A folder whose token the server has just accepted.
+    pub fn signed_in(forge: Forge, host: &str, user: &str) -> Self {
+        AuthStatus {
+            forge,
+            host: host.to_string(),
+            authenticated: true,
+            refused: false,
+            user: Some(user.to_string()),
+            accounts: vec![Account { login: user.to_string(), active: true, ok: true, shared: false, expires: false }],
+            lines: vec![format!("✓ Signed in to {host} as {user}")],
+        }
+    }
+
     /// Someone is logged in here, even if the token no longer works.
     pub fn has_login(&self) -> bool {
         self.authenticated || !self.accounts.is_empty()
@@ -124,7 +140,6 @@ pub struct LoginResult {
 
 /// Which glab/gh configuration a call uses: the global one (`~/.config/gh`,
 /// glab's default) or a folder's own directory below hanko's data folder.
-/// Tokens stay in the keychain either way; the directories hold no secrets.
 #[derive(Debug, Clone)]
 pub enum Cfg {
     Global,
@@ -132,14 +147,6 @@ pub enum Cfg {
 }
 
 impl Cfg {
-    /// Refuses a folder's configuration that would send the token somewhere else. The global one is the user's own.
-    pub(crate) fn check(&self, forge: Forge, host: &str) -> Result<(), String> {
-        match self {
-            Cfg::Global => Ok(()),
-            Cfg::Folder(dir) => crate::cliscope::check_settings(dir, forge, host),
-        }
-    }
-
     pub fn env(&self, forge: Forge) -> proc::Env {
         let var = match forge {
             Forge::Gitlab => "GLAB_CONFIG_DIR",
@@ -193,17 +200,7 @@ pub fn accounts(cfg: &Cfg, forge: Forge, extra_hosts: &[String]) -> ForgeAccount
     ForgeAccounts { forge, cli: forge.cli(), installed, error, hosts }
 }
 
-/// Stores a token that `check_token` has accepted in the CLI's keychain.
-/// The caller owns the token and wipes it.
-pub fn login(cfg: &Cfg, forge: Forge, host: &str, token: &str) -> Result<LoginResult, String> {
-    validate_token(token)?;
-    match forge {
-        Forge::Gitlab => glab::login(cfg, host, token),
-        Forge::Github => gh::login(cfg, host, token),
-    }
-}
-
-/// The token glab/gh have stored for `host`, to reuse it for a folder. `user`: which of gh's
+/// The token glab/gh themselves have stored for `host`, to reuse it for a folder. `user`: which of gh's
 /// accounts, otherwise the active one. Refuses logins that are renewed (see [`Account::expires`]).
 /// The caller wipes it.
 pub fn stored_token(cfg: &Cfg, forge: Forge, host: &str, user: Option<&str>) -> Result<String, String> {
@@ -257,15 +254,14 @@ fn scope_names<'a>(names: impl Iterator<Item = &'a str>) -> Option<Vec<String>> 
 pub fn token_scopes(forge: Forge, host: &str, token: &str) -> Option<Vec<String>> {
     let path = if forge == Forge::Gitlab { "personal_access_tokens/self" } else { "user" };
     let out = ask_server(forge, host, token, path).ok()?;
-    let mut parts = out.rsplitn(3, '\n');
-    if parts.next()?.trim() != "200" {
+    let (body, header, code) = parts(&out);
+    if code != 200 {
         return None;
     }
-    let header = parts.next()?;
     if forge == Forge::Github {
         return scope_names(header.split(','));
     }
-    let body: serde_json::Value = serde_json::from_str(parts.next()?.trim()).ok()?;
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
     scope_names(body.get("scopes")?.as_array()?.iter().map(|s| s.as_str().unwrap_or("?")))
 }
 
@@ -287,6 +283,26 @@ pub fn check_token(forge: Forge, host: &str, token: &str) -> Result<TokenInfo, S
         info.scopes = token_scopes(forge, host, token);
     }
     Ok(info)
+}
+
+/// Whether the sign-in of a folder works: asks the server about its `token`.
+pub fn token_status(forge: Forge, host: &str, token: &str) -> AuthStatus {
+    let failed = |refused: bool, line: String| AuthStatus {
+        refused,
+        accounts: vec![Account { login: glab::UNKNOWN.into(), active: true, ok: false, shared: false, expires: false }],
+        lines: vec![format!("x {}", proc::short(&line, 300))],
+        ..AuthStatus::logged_out(forge, host)
+    };
+    let out = match check_supported(forge, host).and_then(|()| ask_server(forge, host, token, "user")) {
+        Ok(out) => out,
+        Err(e) => return failed(false, e.split_once(DETAILS).map_or(e.clone(), |(_, details)| details.into())),
+    };
+    let (body, _, code) = parts(&out);
+    match (code, login_in(forge, body)) {
+        (200, Some(user)) => AuthStatus::signed_in(forge, host, &user),
+        (200, None) => failed(false, format!("Unexpected answer from {host}")),
+        (code, _) => failed(code == 401, format!("{host} answered with HTTP {code}")),
+    }
 }
 
 /// The answer of the server's API at `path`: body, then the `X-OAuth-Scopes` header, then the HTTP
@@ -320,28 +336,33 @@ fn ask_server(forge: Forge, host: &str, token: &str, path: &str) -> Result<Strin
     Ok(redact(&proc::strip_ansi(&out.stdout), token))
 }
 
+/// What [`ask_server`] returns, in its parts: body, permissions, HTTP status.
+fn parts(out: &str) -> (&str, &str, u16) {
+    let mut parts = out.rsplitn(3, '\n').map(str::trim);
+    let mut next = || parts.next().unwrap_or("");
+    let (code, scopes, body) = (next(), next(), next());
+    (body, scopes, code.parse().unwrap_or(0))
+}
+
+/// The name of the account in the server's answer.
+fn login_in(forge: Forge, body: &str) -> Option<String> {
+    let field = if forge == Forge::Gitlab { "username" } else { "login" };
+    let login = serde_json::from_str::<serde_json::Value>(body).ok()?.get(field)?.as_str()?.to_string();
+    validate_login(&login).is_ok().then_some(login)
+}
+
 /// curl's output for `check_token`: body, then the `X-OAuth-Scopes` header
 /// (GitHub classic tokens only), then the HTTP status.
 pub fn parse_token_check(forge: Forge, host: &str, out: &str) -> Result<TokenInfo, String> {
-    let mut parts = out.rsplitn(3, '\n');
-    let code: u16 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
-    let scopes = parts.next().unwrap_or("").trim();
-    let body = parts.next().unwrap_or("").trim();
+    let (body, scopes, code) = parts(out);
     if code != 200 {
         return Err(match forge {
             Forge::Gitlab => glab::rejection_message(host, code, body),
             Forge::Github => gh::rejection_message(host, code, body),
         });
     }
-    let field = match forge {
-        Forge::Gitlab => "username",
-        Forge::Github => "login",
-    };
-    let login = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get(field)?.as_str().map(str::to_string))
+    let login = login_in(forge, body)
         .ok_or_else(|| format!("Unexpected answer from {host}\nIs this really a {} server?{DETAILS}{body}", forge.label()))?;
-    validate_login(&login)?;
     if forge == Forge::Github && !scopes.is_empty() {
         let have: Vec<&str> = scopes.split(',').map(str::trim).collect();
         // GitHub names only the widest permission, which includes the others.
@@ -357,9 +378,14 @@ pub fn parse_token_check(forge: Forge, host: &str, out: &str) -> Result<TokenInf
     Ok(TokenInfo { login, scopes: if forge == Forge::Github { scope_names(scopes.split(',')) } else { None } })
 }
 
-pub fn open_token_page(forge: Forge, host: &str) -> Result<(), String> {
+/// Names of permissions, separated by commas. They become a part of an address. A token has digits or capital letters.
+pub fn are_scopes(list: &str) -> bool {
+    !list.is_empty() && list.len() < 500 && list.split(',').all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || "_:".contains(c)))
+}
+
+pub fn open_token_page(forge: Forge, host: &str, scopes: &str) -> Result<(), String> {
     let open = paths::resolve_bin("open")?;
-    let url = forge.token_page_url(host);
+    let url = forge.token_page_url(host, scopes);
     let out = proc::run(&open, &[&url], None, Duration::from_secs(10))?;
     if out.success() { Ok(()) } else { Err(format!("Could not open the browser: {}", out.combined())) }
 }
@@ -407,34 +433,6 @@ pub fn validate_login(user: &str) -> Result<(), String> {
 /// Separates the user-facing message of an error from technical details
 /// (CLI output) that the UI folds away and offers to copy.
 pub const DETAILS: &str = "\n\n--- Details ---\n";
-
-/// Runs `<cli> auth login ...` with the token on stdin.
-pub fn run_login(cli: &str, args: &[&str], token: &str, env: &proc::Env) -> Result<proc::Output, String> {
-    let bin = paths::resolve_bin(cli)?;
-    let mut input = format!("{token}\n");
-    let out = proc::run_env(&bin, args, Some(input.as_bytes()), Duration::from_secs(45), env);
-    wipe(&mut input);
-    let out = out?;
-    if !out.success() {
-        let msg = redact(&out.combined(), token);
-        return Err(if out.timed_out {
-            format!("{cli} auth login timed out")
-        } else if msg.is_empty() {
-            format!("{cli} auth login failed")
-        } else {
-            format!("{cli} auth login failed\n{cli} stopped the sign-in. The details say what went wrong.{DETAILS}{msg}")
-        });
-    }
-    Ok(out)
-}
-
-/// Safety net: did the CLI fall back to plaintext storage?
-pub fn plaintext_warning(cli: &str, files: &[PathBuf], token: &str) -> Option<String> {
-    files
-        .iter()
-        .any(|p| std::fs::read_to_string(p).map(|s| s.contains(token)).unwrap_or(false))
-        .then(|| format!("Warning: {cli} wrote the token to its configuration file as plain text (no keychain available?)."))
-}
 
 /// Removes `key`'s block from a YAML file, line by line so comments and
 /// formatting survive: below the top-level `parent:` key, or at the top level
@@ -569,7 +567,8 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert!(Forge::Github.token_page_url("github.com").starts_with("https://github.com/settings/tokens/new?"));
-        assert!(Forge::Gitlab.token_page_url("git.x.de").starts_with("https://git.x.de/-/user_settings/"));
+        assert!(Forge::Github.token_page_url("github.com", "").starts_with("https://github.com/settings/tokens/new?"));
+        assert!(Forge::Github.token_page_url("github.com", "gist,workflow").ends_with("&scopes=repo,read:org,gist,workflow"));
+        assert!(Forge::Gitlab.token_page_url("git.x.de", "").starts_with("https://git.x.de/-/user_settings/"));
     }
 }

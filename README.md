@@ -93,8 +93,8 @@ Already have your own `includeIf` rules in `~/.gitconfig`? hanko lists them and 
   hanko makes a backup before every change.
 - **Outside that block,** hanko changes something only when you set your default identity or adopt a rule of your own.
 - **Tokens** live in the macOS keychain, never in a file or a log. Before saving a token, hanko asks the server whether it is valid.
-- **`glab` and `gh`** are signed in only inside your folders once you have run `hanko shell install`. On GitHub, every folder has its
-  own token. On GitLab, all folders on the same server share one account.
+- **`glab` and `gh`** are signed in only inside your folders once you have run `hanko shell install`. Every folder has its
+  own token, so two folders can use different accounts on the same server.
 - **The way back:** `hanko uninstall` first shows what will happen, then undoes everything. SSH keys and backups stay.
 
 Read more about [~/.gitconfig](https://pandoras-calculator.github.io/hanko/concepts/gitconfig/),

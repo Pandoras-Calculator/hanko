@@ -1,15 +1,10 @@
-//! GitHub via `gh` (checked against 2.107).
+//! GitHub via `gh` (checked against 2.108).
 //!
-//! `gh auth login --with-token` reads a classic PAT from stdin, validates it
-//! (rejects bad tokens without storing them) and stores it in the keychain.
-//! gh supports several accounts per host with one active account.
-//!
-//! Folders don't use that keychain: their token is in hanko's own entry
-//! ([`keychain`]) and reaches gh as `GH_TOKEN`, so every folder can have its
-//! own token, even for the same account (one per organisation).
+//! gh stores tokens in the macOS keychain, one entry per server and account, and one account per
+//! server is active. Only the global sign-in uses that. Folders have a token of their own ([`crate::keychain`]).
 
-use crate::forge::{self, Account, AuthStatus, Cfg, Forge, LoginResult};
-use crate::{keychain, paths, proc};
+use crate::forge::{self, Account, AuthStatus, Cfg, Forge};
+use crate::{paths, proc};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -57,7 +52,7 @@ pub fn parse_status(host: &str, json: &str) -> Result<AuthStatus, String> {
                 details.push("active".to_string());
             }
             if let Some(src) = &a.token_source {
-                details.push(if is_env_source(src) { "token of the folder".to_string() } else { src.clone() });
+                details.push(src.clone());
             }
             if let Some(p) = &a.git_protocol {
                 details.push(format!("git: {p}"));
@@ -72,8 +67,7 @@ pub fn parse_status(host: &str, json: &str) -> Result<AuthStatus, String> {
             }
             // The server writes the name and the error: a line break in them must not start a new line.
             lines.push(proc::short(&line, 1000));
-            let shared = !a.token_source.as_deref().is_some_and(is_env_source);
-            Account { login: proc::short(&a.login, 100), active: a.active, ok, shared, expires: a.refreshable }
+            Account { login: proc::short(&a.login, 100), active: a.active, ok, shared: true, expires: a.refreshable }
         })
         .collect();
     if accounts.is_empty() {
@@ -90,11 +84,6 @@ pub fn parse_status(host: &str, json: &str) -> Result<AuthStatus, String> {
         accounts,
         lines,
     })
-}
-
-/// Token from the environment (here: the folder's own, from hanko's keychain entry).
-fn is_env_source(src: &str) -> bool {
-    src.starts_with("GH_") || src.starts_with("GITHUB_")
 }
 
 pub fn parse_all(json: &str) -> Result<Vec<AuthStatus>, String> {
@@ -117,20 +106,8 @@ pub fn status_all(cfg: &Cfg) -> Result<Vec<AuthStatus>, String> {
 }
 
 pub fn status(cfg: &Cfg, host: &str) -> Result<AuthStatus, String> {
-    status_as(cfg, host, None)
-}
-
-/// Status with `token` (a folder's own) handed to gh through the environment.
-pub fn status_as(cfg: &Cfg, host: &str, token: Option<&str>) -> Result<AuthStatus, String> {
-    cfg.check(Forge::Github, host)?;
     let gh = paths::resolve_bin("gh")?;
-    let mut env = cfg.env(Forge::Github);
-    if let Some(t) = token {
-        env.extend(keychain::gh_env(t));
-    }
-    let out = proc::run_env(&gh, &["auth", "status", "--hostname", host, "--json", "hosts"], None, Duration::from_secs(20), &env);
-    drop(env);
-    let out = out?;
+    let out = proc::run_env(&gh, &["auth", "status", "--hostname", host, "--json", "hosts"], None, Duration::from_secs(20), &cfg.env(Forge::Github))?;
     if out.timed_out {
         return Err("gh auth status timed out".into());
     }
@@ -141,65 +118,11 @@ pub fn status_as(cfg: &Cfg, host: &str, token: Option<&str>) -> Result<AuthStatu
     parse_status(host, &out.stdout)
 }
 
-pub fn login(cfg: &Cfg, host: &str, token: &str) -> Result<LoginResult, String> {
-    forge::run_login(
-        "gh",
-        &[
-            "auth", "login",
-            "--hostname", host,
-            "--git-protocol", "ssh",
-            "--skip-ssh-key",
-            "--with-token",
-        ],
-        token,
-        &cfg.env(Forge::Github),
-    )?;
-    let warning = forge::plaintext_warning("gh", &config_files(cfg), token);
-    let st = status(cfg, host)?;
-    if !st.authenticated {
-        return Err(format!(
-            "gh reports no valid active account after signing in\n{host} accepted the token before. Please run the checks, or sign in again.{}{}",
-            forge::DETAILS,
-            st.lines.join("\n")
-        ));
-    }
-    Ok(LoginResult { status: st, warning, scopes: None })
-}
-
-/// A folder's login: the token goes into hanko's keychain entry for the folder
-/// (replacing an older one), not into gh's shared one. `check_token` has
-/// accepted it. If gh does not accept it, the previous token comes back.
-pub fn login_folder(cfg: &Cfg, profile_id: &str, label: &str, host: &str, token: &str) -> Result<LoginResult, String> {
+/// `ssh` or `https` for git operations of gh (clone, pr checkout) with this configuration.
+pub fn set_git_protocol(cfg: &Cfg, protocol: &str) -> Result<(), String> {
     let gh = paths::resolve_bin("gh")?;
-    cfg.check(Forge::Github, host)?;
-    let mut previous = keychain::read(profile_id)?;
-    keychain::store(profile_id, label, token)?;
-    let result = (|| {
-        // SSH for git operations of gh (clone, pr checkout), as `gh auth login --git-protocol ssh`.
-        let out = proc::run_env(&gh, &["config", "set", "git_protocol", "ssh"], None, Duration::from_secs(20), &cfg.env(Forge::Github))?;
-        if !out.success() {
-            return Err(format!("gh config set git_protocol failed{}{}", forge::DETAILS, out.combined()));
-        }
-        let st = status_as(cfg, host, Some(token))?;
-        if !st.authenticated {
-            return Err(format!(
-                "gh does not accept the token\n{host} accepted it before. Please sign in again.{}{}",
-                forge::DETAILS,
-                forge::redact(&st.lines.join("\n"), token)
-            ));
-        }
-        Ok(LoginResult { status: st, warning: None, scopes: None })
-    })();
-    if result.is_err() {
-        let _ = match previous.as_deref() {
-            Some(old) => keychain::store(profile_id, label, old),
-            None => keychain::delete(profile_id).map(|_| ()),
-        };
-    }
-    if let Some(p) = previous.as_mut() {
-        forge::wipe(p);
-    }
-    result
+    let out = proc::run_env(&gh, &["config", "set", "git_protocol", protocol], None, Duration::from_secs(20), &cfg.env(Forge::Github))?;
+    if out.success() { Ok(()) } else { Err(format!("gh config set git_protocol failed{}{}", forge::DETAILS, out.combined())) }
 }
 
 /// Why GitHub refused the token (HTTP `code`, response `body`).
@@ -213,13 +136,12 @@ pub fn rejection_message(host: &str, code: u16, body: &str) -> String {
     format!("{msg}{}HTTP {code}\n{body}", forge::DETAILS)
 }
 
-/// Drops the host from gh's hosts.yml only; the keychain entries stay (for
-/// another config that still uses them).
+/// Drops the host from gh's hosts.yml only; the keychain entries stay.
 pub fn forget(cfg: &Cfg, host: &str) -> Result<(), String> {
     forge::forget_host(&config_files(cfg), None, host)
 }
 
-fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
+pub(crate) fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
     let mut files = vec![];
     if let Cfg::Folder(dir) = cfg {
         return vec![dir.join("hosts.yml")];
@@ -233,7 +155,6 @@ fn config_files(cfg: &Cfg) -> Vec<std::path::PathBuf> {
 /// The token gh has stored for `user` (or the active account), and whether gh keeps renewing
 /// it: gh then says so on stderr. The caller wipes it.
 pub fn token(cfg: &Cfg, host: &str, user: Option<&str>) -> Result<(String, bool), String> {
-    cfg.check(Forge::Github, host)?;
     let gh = paths::resolve_bin("gh")?;
     let mut args = vec!["auth", "token", "--hostname", host];
     if let Some(u) = user {
@@ -255,7 +176,6 @@ pub fn token(cfg: &Cfg, host: &str, user: Option<&str>) -> Result<(String, bool)
 /// it. `revoke: false` prevents that, for a token a folder still uses.
 pub fn logout(cfg: &Cfg, host: &str, user: &str, revoke: bool) -> Result<(), String> {
     forge::validate_login(user)?;
-    cfg.check(Forge::Github, host)?;
     let gh = paths::resolve_bin("gh")?;
     let args = ["auth", "logout", "--hostname", host, "--user", user, "--no-revoke"];
     let run = |args: &[&str]| proc::run_env(&gh, args, None, Duration::from_secs(20), &cfg.env(Forge::Github));

@@ -130,15 +130,19 @@ belongs to. If the server rejects the token, nothing changes.
 |---|---|
 | `--token-stdin` | Read the token from stdin, for example from a password manager |
 | `--open` | Open the page for creating a token first |
+| `--scopes <list>` | Fill in more permissions on that page, for example `workflow,read:project` |
+| `--git-protocol <ssh\|https>` | What gh or glab uses for Git, for example to clone. The first sign-in sets SSH |
 | `--from <source>` | [Reuse an existing sign-in](../../concepts/glab-gh/#reuse-a-sign-in) instead of a new token: a folder, `global` or `global:<account>` |
 
 ```sh
 op read "op://Private/GitLab/token" | hanko login work --token-stdin
 ```
 
+In the folder itself, [`gh auth login` and `glab auth login`](../../concepts/glab-gh/#sign-in-with-gh-auth-login) do the same.
+
 ### `hanko logout <folder>`
 
-Signs out of glab or gh for this folder. A keychain entry is deleted only if no other configuration uses it.
+Signs out of glab or gh for this folder and deletes its token from the keychain. Other folders stay signed in.
 
 ### `hanko key [folder]`
 

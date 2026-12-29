@@ -36,7 +36,7 @@ pub struct Plan {
     /// At least one shell file (see `cliscope::SHELL_FILES`) has hanko's block.
     pub shell_block: bool,
     pub wrapper: bool,
-    /// Folders with their own glab/gh config (logged out, token removed).
+    /// Folders that are signed in (logged out, token removed).
     pub logins: Vec<Login>,
     pub data_dir: String,
     /// Stay: SSH keys that exist.
@@ -255,7 +255,7 @@ pub fn run(g: &GitConfigPaths, scope: &CliScope, profiles: &[Profile]) -> Result
         if !scope.has_folder_login(p) {
             continue;
         }
-        match scope.folder_purge(p, profiles) {
+        match scope.folder_logout(p) {
             Ok(kept) => {
                 r.done.push(format!("Signed out of {} in “{}” ({host})", forge.cli(), p.name));
                 r.done.extend(kept);

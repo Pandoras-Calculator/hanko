@@ -12,7 +12,8 @@ GLAB=1.141.0
 GLAB_SHA=0ecd71faac5a744fbf0abd35224d2bda3a008f6211effd7190020c1f461d0e5e
 
 work=$(pwd -P)/target/e2e # msb takes no path through a link
-mkdir -p "$work/vm/hanko"
+rm -rf "$work/vm"
+mkdir -p "$work/vm"
 # fetch FILE CHECKSUM URL
 fetch() {
   if [ ! -f "$work/$1" ]; then
@@ -30,12 +31,11 @@ fetch "$glab.tar.gz" $GLAB_SHA "https://gitlab.com/gitlab-org/cli/-/releases/v$G
 
 tar -xzf "$work/$gh.tar.gz" -C "$work/vm" --strip-components 2 "$gh/bin/gh"
 tar -xzf "$work/$glab.tar.gz" -C "$work/vm" --strip-components 1 bin/glab
-cargo run -q --locked -p hanko-core --example wrappers -- "$work/vm/hanko"
 # The same code as on the Mac, without the app. The VM has Linux.
 target=aarch64-unknown-linux-musl
 rustup target list --installed | grep -qx $target || { echo "Rust for the VM is missing: rustup target add $target" >&2; exit 1; }
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build -q --locked -p hanko-cli --target $target
-cp target/$target/debug/hanko "$work/vm/hanko/hanko"
+cp target/$target/debug/hanko "$work/vm/hanko"
 cp e2e/*.mjs "$work/vm/"
 
 echo "Testing hanko with gh $GH and glab $GLAB in a VM"

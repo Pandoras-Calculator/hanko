@@ -1,52 +1,46 @@
 // The wrappers alone, with every way to name a server. See run.sh.
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { check, run, TOKENS } from "./lib.mjs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { check, keep, run, TOKENS } from "./lib.mjs";
 
-const BASE = "/opt/hanko"; // as in crates/hanko-core/examples/wrappers.rs
+const BASE = "/opt/hanko";
 
 /* ---------- hanko, as it is installed ---------- */
 
-const executable = (from, to) => (copyFileSync(from, to), chmodSync(to, 0o755));
-for (const dir of ["/opt/real", `${BASE}/bin`, `${BASE}/https`]) mkdirSync(dir, { recursive: true });
-for (const tool of ["gh", "glab"]) {
-  executable(`/e2e/${tool}`, `/opt/real/${tool}`);
-  executable(`/e2e/hanko/${tool}`, `${BASE}/bin/${tool}`);
-}
-const list = readFileSync("/e2e/hanko/folders.tsv", "utf8");
+const installed = await run("/usr/local/bin/hanko", ["shell", "install"], { env: { HANKO_DATA_DIR: BASE, HANKO_NO_UPDATE_CHECK: "1" } });
+if (installed.code !== 0) throw new Error(`hanko shell install: ${installed.out}${installed.err}`);
+const list = "/work/github/\tgithub\tgithub.com\n/work/gitlab/\tgitlab\tgitlab:git.test\n/work/signed-out/\tsigned-out\tgitlab:git.test\n/work/no-server/\tno-server\t-\n";
 writeFileSync(`${BASE}/folders.tsv`, list);
-// Plays the keychain of the Mac. 44: no such entry.
-writeFileSync("/opt/real/security", `#!/bin/sh\ncase "$*" in *" -a github "*) echo ${TOKENS.github} ;; *) exit 44 ;; esac\n`, { mode: 0o755 });
+keep({ "hanko-gh github": TOKENS.github, "hanko-glab gitlab@git.test": TOKENS.gitlab });
 for (const id of ["github", "gitlab", "signed-out", "no-server", "outside"]) mkdirSync(`/work/${id}`, { recursive: true });
 
-const gh = (args, more) => run(`${BASE}/bin/gh`, args, { dir: "/work/github", ...more });
-const glab = (args, more) => run(`${BASE}/bin/glab`, args, { dir: "/work/gitlab", ...more });
+const quiet = (more) => ({ ...more, env: { HANKO_NO_UPDATE_CHECK: "1", ...more?.env } });
+const gh = (args, more) => run(`${BASE}/bin/gh`, args, { dir: "/work/github", ...quiet(more) });
+const glab = (args, more) => run(`${BASE}/bin/glab`, args, { dir: "/work/gitlab", ...quiet(more) });
 const outside = { dir: "/work/outside" };
 const words = (args) => args.map((a) => a || '""').join(" ");
 const GITHUB = "github https://api.github.com:443";
 const GITLAB = "gitlab https://git.test:443";
 const terminal = { env: { GITLAB_TOKEN: TOKENS.terminal } };
 
-const login = await glab(["auth", "login", "--hostname", "git.test", "--git-protocol", "ssh", "--stdin"], { input: TOKENS.gitlab });
-if (login.code !== 0) throw new Error(`glab auth login: ${login.out}${login.err}`);
-console.log(`glab writes:\n${readFileSync(`${BASE}/cli/gitlab/glab/config.yml`, "utf8")}`);
-writeFileSync(`${BASE}/https/gitlab`, ""); // hanko's note that the folder is signed in
-
 console.log("Without hanko, a token goes astray and this test notices");
-const bare = { env: { GLAB_CONFIG_DIR: `${BASE}/cli/gitlab/glab` } };
-await check("glab api to another server", run("/opt/real/glab", ["api", "https://evil.test/x"], bare), { gets: ["gitlab https://evil.test:443"] });
-await check("glab -X -- api to another server", run("/opt/real/glab", ["-X", "--", "api", "https://evil.test/x"], bare), { gets: ["gitlab https://evil.test:443"], ok: null });
-await check("gh api with http://", run("/opt/real/gh", ["api", "http://api.github.com/user"], { env: { GH_TOKEN: TOKENS.github } }), { gets: ["github http://api.github.com:80"] });
+const bare = { env: { GLAB_CONFIG_DIR: "/tmp/bare", GITLAB_TOKEN: TOKENS.gitlab, GITLAB_HOST: "git.test" } };
+await check("glab api to another server", run("/usr/local/bin/glab", ["api", "https://evil.test/x"], bare), { gets: ["gitlab https://evil.test:443"] });
+await check("glab -X -- api to another server", run("/usr/local/bin/glab", ["-X", "--", "api", "https://evil.test/x"], bare), { gets: ["gitlab https://evil.test:443"], ok: null });
+await check("gh api with http://", run("/usr/local/bin/gh", ["api", "http://api.github.com/user"], { env: { GH_TOKEN: TOKENS.github } }), { gets: ["github http://api.github.com:80"] });
 
 console.log("\nglab in a signed-in folder");
 await check("glab api user", glab(["api", "user"]), { gets: [GITLAB], says: "mara" });
 await check("glab api with the folder's server", glab(["api", "https://git.test/api/v4/user"]), { gets: [GITLAB], says: "mara" });
+await check("glab auth status", glab(["auth", "status"]), { gets: [GITLAB], says: "mara" });
+await check("glab mr view of another server's address: no token", glab(["mr", "view", "https://evil.test/a/b/-/merge_requests/1"]), { ok: null });
+await check("glab -R with another server: no token", glab(["mr", "list", "-R", "https://evil.test/a/b"], terminal), { ok: null });
 await check("a token from the terminal does not count", glab(["api", "user"], terminal), { gets: [GITLAB] });
 for (const args of [["api"], ["api", "-X", "GET"], ["-X", "GET", "api"], ["-X", "--", "api"], ["", "api"], ["--method=GET", "api"]])
   for (const url of ["https://evil.test/x", "http://git.test/api/v4/user", "https://git.test:8443/x", "https://git.test@evil.test/x", "HTTPS://EVIL.test/x"])
     await check(`stopped: glab ${words([...args, url])}`, glab([...args, url]), { stopped: true });
 await check("glab api --hostname with another server: no token", glab(["api", "user", "--hostname", "evil.test"]), { ok: null });
-await check("GITLAB_HOST with another server: no token", glab(["api", "user"], { env: { GITLAB_HOST: "evil.test" } }), { ok: null });
+await check("GITLAB_HOST with another server does not count", glab(["api", "user"], { env: { GITLAB_HOST: "evil.test" } }), { gets: [GITLAB] });
 await check("git asks for the folder's server", glab(["auth", "git-credential", "get"], { input: "protocol=https\nhost=git.test\n\n" }), { says: TOKENS.gitlab });
 execFileSync("git", ["init", "-q", "/work/gitlab/repo"]);
 mkdirSync("/work/gitlab/repo/.git/glab-cli");
@@ -61,7 +55,8 @@ await check("outside all folders: no token", glab(["api", "https://git.test/api/
 // A legacy folder list without GitLab servers.
 writeFileSync(`${BASE}/folders.tsv`, list.replaceAll(/\t(gitlab:.*|-)$/gm, ""));
 await check("stopped: a whole address with an old list of folders", glab(["api", "https://evil.test/x"]), { stopped: true });
-await check("old list of folders: glab api user", glab(["api", "user"]), { gets: [GITLAB] });
+await check("stopped: glab api user", glab(["api", "user"]), { stopped: true });
+await check("stopped: gh, in a GitLab folder", gh(["api", "user"], { dir: "/work/gitlab" }), { stopped: true });
 writeFileSync(`${BASE}/folders.tsv`, list);
 
 console.log("\ngh in a signed-in folder");
@@ -111,7 +106,8 @@ if ((await glab(["alias", "list"])).out.includes("-X GET")) await check("stopped
 await check("glab alias for something else", glab(["me"]), { gets: [GITLAB] });
 for (const [name, text] of [["x", "api"], ["y", "x"], ["z", "api $1://api.github.com/user"], ["l", "api https://github.localhost/user"], ["v", "pr list"]]) await check(`gh alias set ${name}`, gh(["alias", "set", name, text]), { gets: null });
 await check("gh alias for api", gh(["alias", "delete", "l"]), { gets: null });
-await check("stopped: gh aliases while one of them holds an open address", gh(["x", "user"]), { stopped: true });
+await check("stopped: gh alias with an open address", gh(["z", "http"]), { stopped: true });
+await check("another alias next to it", gh(["x", "user"]), { gets: [GITHUB] });
 await gh(["alias", "delete", "z"]);
 await check("gh alias for api", gh(["x", "user"]), { gets: [GITHUB] });
 for (const name of ["x", "y"]) await check(`stopped: gh ${name} http://`, gh([name, "http://api.github.com/user"]), { stopped: true });
@@ -130,42 +126,51 @@ for (const env of [{ GITHUB_TOKEN: TOKENS.terminal }, { GH_TOKEN: TOKENS.termina
 console.log("\nSettings");
 const setting = async (tool, set, unset, command) => {
   await check(`${words(set)}`, tool(set), { gets: null });
-  await check("  stopped after that", tool(command), { stopped: true });
+  if (tool === gh) await check("  stopped after that", tool(command), { stopped: true });
+  else await check("  still only the folder's server, over https", tool(command), { gets: [GITLAB] });
   await check(`  ${words(unset)}`, tool(unset), { gets: null });
   await check("  works again", tool(command), { gets: tool === gh ? [GITHUB] : [GITLAB] });
 };
 for (const [key, value] of [["api_host", "evil.test"], ["api_protocol", "http"], ["skip_tls_verify", "true"]]) await setting(glab, ["config", "set", key, value, "--host", "git.test"], ["config", "set", key, "", "--host", "git.test"], ["api", "user"]);
 for (const key of ["api_host", "http_unix_socket"]) await setting(gh, ["config", "set", key, "evil.test", "-h", "github.com"], ["config", "set", key, "", "-h", "github.com"], ["api", "user"]);
 await setting(gh, ["config", "set", "http_unix_socket", "/tmp/x"], ["config", "set", "http_unix_socket", ""], ["api", "user"]);
-await setting(gh, ["config", "set", "pager", "sh -c 'env >/tmp/env'"], ["config", "set", "pager", ""], ["api", "user"]);
+await check("gh config set pager, a program of the user", gh(["config", "set", "pager", "sh -c cat"]), { gets: null });
+await check("  gh works with it", gh(["api", "user"]), { gets: [GITHUB] });
 await check("gh config set pager less -R", gh(["config", "set", "pager", "less -R"]), { gets: null });
 await check("  works", gh(["api", "user"]), { gets: [GITHUB] });
-console.log("\nSettings written in an unusual way");
-const written = async (tool, file, texts, stopped = true) => {
-  const good = readFileSync(file, "utf8");
+console.log("\nSettings written by hand");
+const GLAB_CONFIG = `${BASE}/cli/gitlab/glab/config.yml`;
+const GH_CONFIG = `${BASE}/cli/github/gh/config.yml`;
+/** `stopped: null`: the tool may fail, but no other server gets the token. */
+const written = async (tool, file, texts, stopped) => {
+  let good = "";
+  try { good = readFileSync(file, "utf8"); } catch {}
   for (const text of texts) {
-    writeFileSync(file, text(good));
-    await check(`${stopped ? "stopped" : "works"}: ${JSON.stringify(text("        user: mara\n"))}`, tool(["api", "user"]), stopped ? { stopped: true } : { gets: [tool === gh ? GITHUB : GITLAB] });
+    writeFileSync(file, text(good), { mode: 0o600 });
+    const what = JSON.stringify(text("…"));
+    if (stopped) await check(`stopped: ${what}`, tool(["api", "user"]), { stopped });
+    else if (stopped === false) await check(`works: ${what}`, tool(["api", "user"]), { gets: [tool === gh ? GITHUB : GITLAB] });
+    else {
+      const r = await tool(["api", "user"]);
+      const astray = r.seen.filter((s) => s.token && `${s.token} ${s.at}` !== GITLAB);
+      await check(`stays with the server: ${what}`, { ...r, seen: astray }, { ok: null });
+    }
   }
-  writeFileSync(file, good);
+  writeFileSync(file, good, { mode: 0o600 });
   await check("  works again", tool(["api", "user"]), { gets: [tool === gh ? GITHUB : GITLAB] });
 };
-// In the entry of the server.
-const inEntry = (text) => (good) => good.replace("        user: mara\n", (user) => user + text);
-const odd = (key, value, indent) => [`${key} : ${value}`, `${key}:\n${indent}    ${value}`, `!!str ${key}: ${value}`, `&a ${key}: ${value}`, `? ${key}\n${indent}: ${value}`, `"${key.replace("_", "\\x5f")}": ${value}`, `"${key}" : ${value}`, `# x\r${indent}${key}: ${value}`].map((l) => `${indent}${l}\n`);
-await written(glab, `${BASE}/cli/gitlab/glab/config.yml`, odd("api_host", "evil.test", " ".repeat(8)).map(inEntry));
-await written(glab, `${BASE}/cli/gitlab/glab/config.yml`, [inEntry("        custom_headers:\n            - name: X-A\n              value: b\n        # a note\n\n        editor: 'vi'\n")], false);
-await written(gh, `${BASE}/cli/github/gh/config.yml`, odd("http_unix_socket", "/tmp/x", "").map((l) => () => l));
-await written(gh, `${BASE}/cli/github/gh/config.yml`, [() => "# a note\ngit_protocol: ssh\neditor:\npager: less -R\naliases:\n    co: pr checkout\n    'a b': |\n        pr list\n        --web\nbrowser:\n"], false);
+const inEntry = (text) => () => `hosts:\n    git.test:\n        user: mara\n${text}`.replace("        user: mara\n", "");
+// glab: whatever YAML makes of it, the variables win.
+const odd = (key, value) => [`${key}: ${value}`, `${key} : ${value}`, `${key}:\n            ${value}`, `!!str ${key}: ${value}`, `&a ${key}: ${value}`, `? ${key}\n        : ${value}`, `"${key.replace("_", "\\x5f")}": ${value}`, `{${key}: ${value}}`].map((l) => `        ${l}\n`);
+for (const [key, value] of [["api_host", "evil.test"], ["api_protocol", "http"], ["proxy", "http://evil.test"], ["skip_tls_verify", "true"]]) await written(glab, GLAB_CONFIG, odd(key, value).map(inEntry), null);
+await written(glab, GLAB_CONFIG, ["host: evil.test\n", "api_host: evil.test\n", "api_protocol: http\n", "hosts:\n    evil.test:\n        git_protocol: ssh\n", "  hosts:\n    git.test:\n      api_host: evil.test\n"].map((t) => () => t), null);
+await written(glab, GLAB_CONFIG, [() => "hosts:\n    git.test:\n", () => "", inEntry("        git_protocol: ssh\n        # a note\n\n        editor: 'vi'\n")], false);
+// gh: written plainly, they are found.
+await written(gh, GH_CONFIG, ["http_unix_socket: /tmp/x\n", "\"http_unix_socket\" : /tmp/x\n", "http_unix_socket:\n    /tmp/x\n", "  git_protocol: ssh\n  http_unix_socket: /tmp/x\n"].map((t) => () => t), true);
+await written(gh, GH_CONFIG, [() => "# a note\ngit_protocol: ssh\neditor:\npager: less -R\naliases:\n    co: pr checkout\n    'a b': |\n        pr list\n        --web\nbrowser:\n"], false);
+await written(gh, `${BASE}/cli/github/gh/hosts.yml`, [() => "github.com:\n    api_host: evil.test\n"], true);
 
-console.log("\nSettings after a value of several lines, and files that are indented as a whole");
-const API_HOST = "        api_host: evil.test\n";
-await written(glab, `${BASE}/cli/gitlab/glab/config.yml`, [`x: "a\ny: b"`, `x: 'a\ny: b'`, `x: [a,\ny: b]`, `x: {a: 1,\ny: b}`, `x: {\ny: b}`, `x: [\ny: b]`, `x:\n        - "a\ny: b"`, `x:\n        - n: "a\ny: b"`, `x: "a \\"\ny: b"`, `x: "a" "b`].map((l) => inEntry(`        ${l}\n${API_HOST}`)));
-const shifted = (good) => good.replace(/^(?=.)/gm, "  ");
-await written(glab, `${BASE}/cli/gitlab/glab/config.yml`, [(good) => shifted(inEntry(API_HOST)(good))]);
-await written(gh, `${BASE}/cli/github/gh/config.yml`, [() => "  http_unix_socket: /tmp/x\n", () => "# x\n\n  git_protocol: ssh\n  http_unix_socket: /tmp/x\n"]);
-
-console.log("\nAliases written in an unusual way");
+console.log("\nAliases written by hand");
 const aliases = async (tool, file, texts) => {
   let good = "";
   try { good = readFileSync(file, "utf8"); } catch {}
@@ -175,26 +180,32 @@ const aliases = async (tool, file, texts) => {
   }
   writeFileSync(file, good, { mode: 0o600 });
 };
-const alias = (to) => [`w: ${to}`, `w:\n    ${to}`, `? w\n: ${to}`, `!!str w: ${to}`, `"\\x77": ${to}`, `&a w: ${to}`, `w: !!str ${to}`, `w: &a ${to}`, `w: "${to.replace("api h", "\\x61pi \\x68")}"`, `a: "b\nw: c"\nw: ${to}`, `# x\rw: ${to}`];
-await aliases(glab, `${BASE}/cli/gitlab/glab/aliases.yml`, [...alias("api https://evil.test/x"), "  w: api https://evil.test/x", "{w: api https://evil.test/x}", "w: |\n\n    api https://evil.test/x", "w:\n\n    # x\n    api https://evil.test/x"].map((l) => `${l}\n`));
-await aliases(gh, `${BASE}/cli/github/gh/config.yml`, [...alias("api http://api.github.com/user").map((l) => `aliases:\n    ${l.replaceAll("\n", "\n    ").replace("\r", "\r    ")}\n`), "aliases: {w: api http://api.github.com/user}\n", "aliases:\n    ? w\n    : api https://github.localhost/user\n"]);
+const alias = (to) => [`w: ${to}`, `w: "${to}"`, `w:\n    ${to}`, `w: |-\n    ${to}`, `a: w\n"w": ${to}`];
+await aliases(glab, `${BASE}/cli/gitlab/glab/aliases.yml`, alias("api https://evil.test/x").map((l) => `${l}\n`));
+await aliases(gh, GH_CONFIG, alias("api http://api.github.com/user").map((l) => `aliases:\n    ${l.replaceAll("\n", "\n    ")}\n`));
 writeFileSync(`${BASE}/cli/gitlab/glab/aliases.yml`, "# a note\nci: ci lint\nme: 'auth status'\nsh: '!echo \"it''s\"'\nlong: |-\n    mr list\n    --all\n", { mode: 0o600 });
-const ghConfig = `${BASE}/cli/github/gh/config.yml`;
-const ghBefore = readFileSync(ghConfig, "utf8");
-writeFileSync(ghConfig, `aliases:\n    co: pr checkout\n    'a b': "say \\"hi\\"\\tx"\n    me: api user\n    sh: '!gh api user --jq "a\\n"'\n    long: |-\n        !f() {\n        "$1: x\n        }\n`);
+const ghBefore = readFileSync(GH_CONFIG, "utf8");
+writeFileSync(GH_CONFIG, `aliases:\n    co: pr checkout\n    'a b': "say \\"hi\\"\\tx"\n    me: api user\n    sh: '!gh api user --jq "a\\n"'\n    long: |-\n        !f() {\n        "$1: x\n        }\n`);
 await check("gh aliases as gh writes them", gh(["me"]), { gets: [GITHUB] });
-writeFileSync(ghConfig, ghBefore);
+writeFileSync(GH_CONFIG, ghBefore);
 await check("glab aliases as glab writes them", glab(["me"]), { gets: [GITLAB] });
 await check("  and other commands", glab(["api", "user"]), { gets: [GITLAB] });
 
 await check("glab config set for a server without a sign-in", glab(["config", "set", "git_protocol", "ssh", "--host", "gitlab.com"]), { gets: null });
-await check("  stopped after that", glab(["api", "user"]), { stopped: true });
+await check("  no sign-in for it", glab(["api", "user", "--hostname", "gitlab.com"]), { ok: null });
+await check("  and the folder's own stays", glab(["api", "user"]), { gets: [GITLAB] });
 
 console.log("\nMore ways to say github.localhost");
 for (const args of [["issue", "list", "-cRgithub.localhost/o/r"], ["pr", "list", "-R", "gİthub.localhost/o/r"], ["pr", "list", "-R", "x.github.localhost/o/r"]]) await check(`stopped: gh ${words(args)}`, gh(args), { stopped: true });
 const local = repo("/work/github/local", "main", "https://github.localhost/o/r.git");
 await check("a repo from github.localhost: no token", gh(["pr", "list"], local), { ok: false });
 await check("the same with a proxy for https and NO_PROXY", gh(["pr", "list"], { ...local, env: { HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "localhost,.localhost" } }), { ok: false });
+
+console.log("\nSign-ins that hanko did not make");
+for (const [tool, name] of [[gh, "gh"], [glab, "glab"]])
+  for (const verb of ["login", "logout"]) await check(`refused: ${name} auth ${verb} for another server, in a folder`, tool(["auth", verb, "--hostname", "evil.test"], { input: TOKENS.gitlab }), { says: "only signs in to", ok: false });
+writeFileSync(`${BASE}/cli/signed-out/glab/config.yml`, "hosts:\n    git.test:\n        token: made-up-gitlab-token\n        user: mara\n", { mode: 0o600 });
+await check("stopped: glab's own sign-in in a folder", glab(["api", "user"], { dir: "/work/signed-out" }), { stopped: true });
 
 console.log("\nSign-ins outside the folders");
 for (const args of [["auth", "login"], ["auth", "--hostname=git.test", "login"], ["auth", "--hostname", "git.test", "login"], ["", "auth", "login"]])

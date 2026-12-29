@@ -72,8 +72,6 @@ export function ProfileDetail(props: {
   const [freshKey, setFreshKey] = useState(false);
   const [copied, setCopied] = useState(false);
   const cli = profile.forge ? forgeInfo[profile.forge].cli : null;
-  // glab keeps one token per server for all folders; GitHub folders each have their own.
-  const shared = props.profiles.filter((p) => p.id !== profile.id && p.forge === "gitlab" && p.forge === profile.forge && p.forgeHost === profile.forgeHost);
   const globalLogin = props.globalHosts.find((h) => h.forge === profile.forge && h.host === profile.forgeHost && (h.authenticated || h.accounts.length > 0));
 
   const remove = async () => {
@@ -337,11 +335,7 @@ export function ProfileDetail(props: {
                       </Button>
                       <ConfirmButton
                         title={`Sign out of ${cli} in “${profile.name}”?`}
-                        description={
-                          shared.length > 0
-                            ? `${cli} will no longer be signed in in this folder. The token stays in the keychain as long as another folder on the same server (${shared.map((p) => p.name).join(", ")}) is signed in.`
-                            : `${cli} will no longer be signed in in this folder. ${profile.forge === "github" ? "The folder’s token" : "The token"} is removed from the macOS keychain.`
-                        }
+                        description={`${cli} will no longer be signed in in this folder. The folder’s token is removed from the macOS keychain.`}
                         confirmLabel="Sign out"
                         variant="outline"
                         disabled={busy}
@@ -369,8 +363,6 @@ export function ProfileDetail(props: {
                         {status.auth?.authenticated && (
                           <Muted>
                             Switches only the account for {cli}. The name, email and SSH key of the folder stay.
-                            {shared.length > 0 &&
-                              ` ${cli} allows only one account per server. To use a different one, first sign out of the other folders on this server (${shared.map((p) => p.name).join(", ")}).`}
                           </Muted>
                         )}
                         <FolderLogin
@@ -391,12 +383,6 @@ export function ProfileDetail(props: {
                   )}
                 </AnimatePresence>
               </StatusRow>
-              {cli && shared.length > 0 && (
-                <li className="px-3 py-2 text-[0.85rem] text-muted-foreground">
-                  {cli} uses one account per server for all folders. Folders on the same server ({shared.map((p) => p.name).join(", ")}) therefore use the same
-                  GitLab account, even though you sign in to each folder separately.
-                </li>
-              )}
             </ul>
             <CheckResults status={status} />
           </Section>

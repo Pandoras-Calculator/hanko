@@ -249,7 +249,7 @@ export function installDevMock() {
       case "auth_login_from": {
         await sleep(600);
         const p = profiles.find((x) => x.id === a.profileId)!;
-        folderAuth[p.id] = { ...auth(p.forge!, p.forgeHost!), authenticated: true, refused: false, user: a.source.user, accounts: [{ login: a.source.user, active: true, ok: true, shared: p.forge === "gitlab" }] };
+        folderAuth[p.id] = { ...auth(p.forge!, p.forgeHost!), authenticated: true, refused: false, user: a.source.user, accounts: [{ login: a.source.user, active: true, ok: true, shared: false }] };
         return { status: folderAuth[p.id], warning: null, scopes: p.forge === "gitlab" ? ["read_api"] : ["repo", "read:org", "gist"], removedGlobal: [] };
       }
       case "global_logins":
@@ -314,7 +314,7 @@ export function installDevMock() {
         if (a.token === "ok-token") {
           const removed = globalHosts.filter((h) => h.forge === p.forge && h.host === p.forgeHost);
           globalHosts = globalHosts.filter((h) => !removed.includes(h));
-          folderAuth[p.id] = { ...auth(p.forge!, p.forgeHost!), authenticated: true, refused: false, user: "max", accounts: [{ login: "max", active: true, ok: true, shared: p.forge === "gitlab" }] };
+          folderAuth[p.id] = { ...auth(p.forge!, p.forgeHost!), authenticated: true, refused: false, user: "max", accounts: [{ login: "max", active: true, ok: true, shared: false }] };
           return { status: folderAuth[p.id], warning: null, scopes: p.forge === "gitlab" ? ["read_api"] : ["repo", "read:org", "gist"], removedGlobal: removed.map((h) => `${h.user}@${h.host}`) };
         }
         a.host = p.forgeHost;

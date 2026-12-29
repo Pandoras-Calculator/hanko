@@ -80,7 +80,7 @@ export type GitOverview = { gitconfig: string; global: Identity; rules: Rule[] }
 export type AdoptResult = { profile: ProfileView; backup: string | null };
 export type ForgeAccounts = { forge: Forge; cli: string; installed: boolean; error: string | null; hosts: AuthStatus[] };
 export type SshKey = { path: string; comment: string | null };
-/** `shared`: token in glab/gh's shared keychain entry; `false`: the folder's own token (GitHub). */
+/** `shared`: token in glab/gh's own keychain entry (global sign-ins); `false`: the folder's own token. */
 export type Account = { login: string; active: boolean; ok: boolean; shared: boolean };
 export type AuthStatus = {
   forge: Forge;

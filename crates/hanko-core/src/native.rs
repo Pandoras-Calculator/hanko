@@ -4,7 +4,7 @@
 //!
 //! For writes outside the managed block see `gitconfig.rs`.
 
-use crate::gitconfig::{is_begin, is_end, EVERY_REPO};
+use crate::gitconfig::{sections, Section, EVERY_REPO};
 use crate::profiles::{self, Profile};
 use crate::paths::{self, Place};
 use crate::proc;
@@ -73,43 +73,21 @@ pub(crate) fn parse_header(line: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Minimal parser for the parts of a git config file this app cares about.
+/// The rules in a git config file, each with the files it includes.
 pub fn parse_rules(content: &str) -> Vec<RawRule> {
-    let mut rules: Vec<RawRule> = vec![];
-    let mut in_block = false;
-    let mut current: Option<usize> = None;
-    for (idx, raw) in content.lines().enumerate() {
-        let line = raw.trim();
-        if is_begin(line) {
-            in_block = true;
-            continue;
-        }
-        if is_end(line) {
-            in_block = false;
-            current = None;
-            continue;
-        }
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') {
-            current = match parse_header(line) {
-                // hanko's own file for https is not a rule.
-                Some((_, Some(sub))) if in_block && sub == EVERY_REPO => None,
-                Some((name, sub)) if name == "include" && sub.is_none() || name == "includeif" && sub.is_some() => {
-                    rules.push(RawRule { condition: sub.unwrap_or_default(), paths: vec![], managed: in_block, line: idx + 1 });
-                    Some(rules.len() - 1)
-                }
-                _ => None,
-            };
-            continue;
-        }
-        if let (Some(i), Some((key, value))) = (current, line.split_once('='))
-            && key.trim().eq_ignore_ascii_case("path") {
-                rules[i].paths.push(unquote(value));
-            }
-    }
-    rules
+    let is_rule = |s: &Section| match (s.name.as_str(), s.sub.as_deref()) {
+        ("include", None) => true,
+        // hanko's own file for https is not a rule.
+        ("includeif", Some(condition)) => !(s.managed && condition == EVERY_REPO),
+        _ => false,
+    };
+    let rule = |s: Section| RawRule {
+        line: content[..s.start].matches('\n').count() + 1,
+        condition: s.sub.unwrap_or_default(),
+        paths: s.settings.into_iter().filter(|(key, path)| key == "path" && !path.is_empty()).map(|(_, path)| path).collect(),
+        managed: s.managed,
+    };
+    sections(content).into_iter().filter(is_rule).map(rule).collect()
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]

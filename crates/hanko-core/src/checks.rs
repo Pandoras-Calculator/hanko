@@ -847,7 +847,7 @@ fn check_cli(h: &Hanko, p: &Profile, status: impl FnOnce() -> Result<forge::Auth
             label,
             level: Level::Fail,
             message: {
-                let says = s.lines.first().map(|l| format!("\n{} says: {}", forge.cli(), proc::short(l, MAX_QUOTE))).unwrap_or_default();
+                let says = s.lines.first().map(|l| format!("\n{}", proc::short(l.trim_start_matches("x "), MAX_QUOTE))).unwrap_or_default();
                 if s.unchecked() {
                     format!("Could not check the sign-in to {}{says}", s.host)
                 } else if s.refused {

@@ -45,12 +45,8 @@ impl Hanko {
         });
         let global: Vec<AuthStatus> = global.into_iter().flat_map(|f| f.hosts).collect();
         let mut out = collect(&folders, &global);
-        for l in out.iter_mut().filter(|l| l.forge == Forge::Gitlab) {
-            let cfg = match &l.source.profile_id {
-                Some(id) => self.scope.folder_cfg(id, Forge::Gitlab)?,
-                None => Cfg::Global,
-            };
-            l.expires = glab::is_oauth(&cfg, &l.host).unwrap_or(false);
+        for l in out.iter_mut().filter(|l| l.forge == Forge::Gitlab && l.folder.is_none()) {
+            l.expires = glab::is_oauth(&Cfg::Global, &l.host).unwrap_or(false);
         }
         Ok(out)
     }
@@ -59,6 +55,7 @@ impl Hanko {
     /// first. A global login stays: other folders may want to reuse it as well.
     pub fn login_from(&self, profile_id: &str, source: &LoginSource) -> Result<FolderLogin, String> {
         self.locked(|| {
+            self.move_old_sign_ins()?;
             let (p, forge, host) = folder_cli(&self.store, profile_id)?;
             let mut token = self.token_of(&p, forge, &host, source)?;
             let result = (|| {
@@ -67,8 +64,7 @@ impl Hanko {
                     return Err(format!("The token belongs to {}, not to {user}\nNothing was changed.", info.login));
                 }
                 let profiles = self.store.load()?;
-                self.check_account(&p, forge, &host, &info.login, &profiles)?;
-                self.store_login(&p, forge, &host, &info, &token, &profiles)
+                self.store_login(&p, forge, &info, &token, &profiles)
             })();
             forge::wipe(&mut token);
             Ok(FolderLogin { result: result?, removed_global: vec![] })
@@ -90,20 +86,11 @@ impl Hanko {
                 None => format!("“{}” has no sign-in (GitLab/GitHub) set up", from.name),
             });
         }
-        if forge == Forge::Github
-            && let Some(token) = keychain::read(&from.id)?
-        {
-            return Ok(token);
-        }
-        if !self.scope.has_folder_cfg(&from.id, forge) {
-            return Err(format!("“{}” is not signed in to {host}", from.name));
-        }
-        forge::stored_token(&self.scope.folder_cfg(&from.id, forge)?, forge, host, source.user.as_deref())
+        keychain::read(forge, host, &from.id)?.ok_or_else(|| format!("“{}” is not signed in to {host}", from.name))
     }
 }
 
-/// Folder logins, then global ones. glab has one token per server, so each server counts once;
-/// GitHub folders can have different tokens for one account and are all listed.
+/// Folder logins, then global ones. Folders can have different tokens for one account, so all are listed.
 fn collect(folders: &[(&Profile, AuthStatus)], global: &[AuthStatus]) -> Vec<ReusableLogin> {
     let entry = |st: &AuthStatus, a: &Account, p: Option<&Profile>| ReusableLogin {
         forge: st.forge,
@@ -113,15 +100,9 @@ fn collect(folders: &[(&Profile, AuthStatus)], global: &[AuthStatus]) -> Vec<Reu
         folder: p.map(|p| p.name.clone()),
         expires: a.expires,
     };
-    let mut out: Vec<ReusableLogin> = vec![];
     let mine = folders.iter().flat_map(|(p, st)| st.accounts.iter().filter(|a| a.ok && a.active).map(move |a| (st, a, Some(*p))));
     let others = global.iter().flat_map(|st| st.accounts.iter().filter(|a| a.ok).map(move |a| (st, a, None)));
-    for (st, a, p) in mine.chain(others) {
-        if st.forge == Forge::Github || !out.iter().any(|o| o.forge == st.forge && o.host == st.host) {
-            out.push(entry(st, a, p));
-        }
-    }
-    out
+    mine.chain(others).map(|(st, a, p)| entry(st, a, p)).collect()
 }
 
 #[cfg(test)]
@@ -150,12 +131,12 @@ mod tests {
     }
 
     #[test]
-    fn lists_working_logins_once() {
+    fn lists_working_logins() {
         let (a, b) = (profile("a", Forge::Gitlab, "git.x"), profile("b", Forge::Gitlab, "git.x"));
         let (org, out) = (profile("org", Forge::Github, "github.com"), profile("out", Forge::Github, "github.com"));
         let folders = [
             (&a, status(Forge::Gitlab, "git.x", &[("max", true, true)])),
-            (&b, status(Forge::Gitlab, "git.x", &[("max", true, true)])),
+            (&b, status(Forge::Gitlab, "git.x", &[("work", true, true)])),
             (&org, status(Forge::Github, "github.com", &[("max", true, true)])),
             (&out, status(Forge::Github, "github.com", &[])),
         ];
@@ -165,7 +146,7 @@ mod tests {
         ];
         let found: Vec<_> = collect(&folders, &global).into_iter().map(|l| (l.user, l.host, l.folder)).collect();
         let e = |u: &str, h: &str, f: Option<&str>| (u.to_string(), h.to_string(), f.map(str::to_string));
-        assert_eq!(found, [e("max", "git.x", Some("a")), e("max", "github.com", Some("org")), e("max", "github.com", None), e("work", "github.com", None)]);
+        assert_eq!(found, [e("max", "git.x", Some("a")), e("work", "git.x", Some("b")), e("max", "github.com", Some("org")), e("max", "git.x", None), e("max", "github.com", None), e("work", "github.com", None)]);
     }
 
     /// Refused before any token is read.

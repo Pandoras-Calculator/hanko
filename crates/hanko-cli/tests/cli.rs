@@ -9,6 +9,7 @@ impl Home {
     /// Own rules `(folder, file)` in `~/.gitconfig`; each file sets `<file>@x`.
     fn new(rules: &[(&str, &str)]) -> Self {
         let h = Home(tempfile::tempdir().unwrap());
+        std::fs::create_dir(h.path().join("keys")).unwrap();
         let mut c = "[user]\n\tname = G\n\temail = global@x\n".to_string();
         for (dir, file) in rules {
             c += &format!("[includeIf \"gitdir:{dir}\"]\n\tpath = ~/{file}\n");
@@ -51,7 +52,7 @@ impl Home {
     }
 
     fn keychain(&self) -> PathBuf {
-        self.path().join("test.keychain-db")
+        self.path().join("keys/test.keychain-db")
     }
 
     fn hanko(&self, args: &[&str]) -> Result<String, String> {
@@ -89,6 +90,12 @@ impl Home {
     fn which(&self, path: &str) -> serde_json::Value {
         serde_json::from_str(&self.hanko(&["which", "--json", path]).unwrap()).unwrap()
     }
+}
+
+/// A script of hanko as the given version wrote it.
+fn written_by(script: &str, version: &str) -> String {
+    let (start, rest) = script.split_once("# Written by hanko ").unwrap();
+    format!("{start}# Written by hanko {version}\n{}", rest.split_once('\n').unwrap().1)
 }
 
 const NESTED: &[(&str, &str)] = &[("~/code/", "parent"), ("~/code/kunde/", "child")];
@@ -874,17 +881,19 @@ case "$1 $2" in
   [ -f "$dir/token" ] || { echo "x No token found"; exit 1; }
   t=$(cat "$dir/token"); echo "Logged in to git.x as ${t#*_} (keyring)" ;;
 "auth login") mkdir -p "$dir"; cat > "$dir/token"; t=$(cat "$dir/token"); printf 'hosts:\n    git.x:\n        user: %s\n' "${t#*_}" > "$dir/config.yml" ;;
-"auth logout") echo "$*" >> "$HOME/glab.log"; rm -f "$dir/token" "$dir/down" "$dir/config.yml" ;;
+"auth logout") echo "$*" >> "$HOME/glab.log"; rm -f "$dir/token" "$dir/down" ;;
 "config get") case "$3" in token) cat "$dir/token" ;; is_oauth2) [ ! -f "$dir/oauth" ] || echo true ;; esac ;;
 *) exit 2 ;;
 esac
 "#;
 
-/// The server: every token is valid and belongs to the account in its name.
+/// The server: every token is valid and belongs to the account in its name. Unless `~/down` or `~/refused` exists.
 const CURL: &str = r#"
 IFS= read -r header
 name=${header#*_}
 for url; do :; done
+if [ -f "$HOME/down" ]; then echo "curl: (6) Could not resolve host" >&2; exit 6; fi
+if [ -f "$HOME/refused" ]; then printf '{"message":"401 Unauthorized"}\n\n401'; exit; fi
 case "$url" in */personal_access_tokens/self) printf '{"scopes":[%s]}\n\n200' "$(cat "$HOME/scopes" 2>/dev/null)"; exit ;; esac
 printf '{"login":"%s","username":"%s"}\n\n200' "$name" "$name"
 "#;
@@ -954,8 +963,44 @@ impl Tools {
     fn stored(&self, folder: &str) -> Option<String> {
         let list: serde_json::Value = serde_json::from_str(&self.0.hanko(&["list", "--json"]).unwrap()).unwrap();
         let id = list.as_array().unwrap().iter().find(|f| f["name"] == folder).unwrap()["id"].as_str().unwrap().to_string();
-        let out = self.0.run("/usr/bin/security", &["find-generic-password", "-s", "hanko-gh", "-a", &id, "-w", &self.0.keychain().to_string_lossy()]);
-        out.status.success().then(|| String::from_utf8(out.stdout).unwrap().trim().to_string())
+        let accounts = [("hanko-gh", id.clone()), ("hanko-glab", format!("{id}@git.x"))];
+        accounts.iter().find_map(|(service, account)| {
+            let out = self.0.run("/usr/bin/security", &["find-generic-password", "-s", service, "-a", account, "-w", &self.0.keychain().to_string_lossy()]);
+            out.status.success().then(|| String::from_utf8(out.stdout).unwrap().trim().to_string())
+        })
+    }
+
+    /// The configuration of glab or gh in the folder.
+    fn config(&self, folder: &str, tool: &str) -> PathBuf {
+        let list: serde_json::Value = serde_json::from_str(&self.0.hanko(&["list", "--json"]).unwrap()).unwrap();
+        let id = list.as_array().unwrap().iter().find(|f| f["name"] == folder).unwrap()["id"].as_str().unwrap().to_string();
+        self.0.path().join("Library/Application Support/io.github.timosg.hanko/cli").join(id).join(tool)
+    }
+
+    /// As hanko up to 0.7 left a sign-in with glab: the token is in the entry that all folders share.
+    fn signed_in_with_0_7(&self, folder: &str, token: &str) {
+        let dir = self.config(folder, "glab");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), token).unwrap();
+        std::fs::write(dir.join("config.yml"), format!("git_protocol: ssh\nhosts:\n    git.x:\n        user: {}\n        use_keyring: \"true\"\n", token.split_once('_').unwrap().1)).unwrap();
+    }
+
+    /// `gh` or `glab` as typed in the terminal in `dir`: exit code, output, messages.
+    fn typed(&self, dir: &str, command: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+        self.typed_with(dir, command, env, std::process::Stdio::null())
+    }
+
+    fn typed_with(&self, dir: &str, command: &[&str], env: &[(&str, &str)], stdin: std::process::Stdio) -> (i32, String, String) {
+        let home = self.0.path();
+        let mut c = self.0.command(home.join(".local/bin").join(command[0]).to_str().unwrap(), &command[1..]);
+        let out = c.current_dir(home.join(dir)).env("PATH", "/usr/bin:/bin").envs(env.iter().copied()).stdin(stdin).output().unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap().trim().to_string(), String::from_utf8(out.stderr).unwrap().trim().to_string())
+    }
+
+    /// The keychain can be read but not changed.
+    fn freeze_keychain(&self, yes: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(self.0.path().join("keys"), std::fs::Permissions::from_mode(if yes { 0o555 } else { 0o755 })).unwrap();
     }
 }
 
@@ -985,10 +1030,14 @@ fn signed_in_folder_switches_accounts() {
     assert!(t.login(&["a", "--from", "b"], "").unwrap().contains(" as work"));
     assert_eq!((t.stored("a"), t.stored("b")), (Some("ghp_work".into()), Some("ghp_work".into())));
 
-    // GitLab: fine as long as no other folder on the server is signed in.
+    // The same with GitLab.
     let t = Tools::new(&["--gitlab", "git.x"]);
     t.login(&["a", "--token-stdin"], "glpat_max").unwrap();
+    t.login(&["b", "--token-stdin"], "glpat_mara").unwrap();
     assert!(t.login(&["a", "--token-stdin"], "glpat_work").unwrap().contains(" as work"));
+    assert_eq!((t.stored("a"), t.stored("b")), (Some("glpat_work".into()), Some("glpat_mara".into())));
+    t.hanko(&["logout", "a"]);
+    assert_eq!((t.stored("a"), t.stored("b")), (None, Some("glpat_mara".into())));
 }
 
 /// The usual reasons why SSH fails, each with what to do. ssh is a stand-in.
@@ -1207,10 +1256,10 @@ fn check_looks_at_the_key_of_a_worktree() {
 #[test]
 fn git_uses_the_folders_sign_in_over_https() {
     let t = Tools::new(&["--github"]);
-    // As the real ones: glab only answers for its own user name.
-    let answer = |own: &str| format!("if [ \"$1 $2\" = \"auth git-credential\" ]; then\n  [ \"$3\" = get ] || {{ echo \"$3\" >> \"$HOME/kept\"; exit 1; }}\n  asked=$(cat)\n  case \"$asked\" in *username=*) exit 1 ;; esac\n{own}\nfi\n");
-    t.write("bin/gh", &format!("#!/bin/sh\n{}{GH}", answer("  [ -n \"$GH_TOKEN$GH_ENTERPRISE_TOKEN\" ] || exit 1\n  printf 'username=x-access-token\\npassword=%s\\n' \"$GH_TOKEN$GH_ENTERPRISE_TOKEN\"; exit")));
-    t.write("bin/glab", &format!("#!/bin/sh\n{}{GLAB}", answer("  [ -f \"$GLAB_CONFIG_DIR/token\" ] || exit 1\n  printf 'username=mara\\npassword=%s\\n' \"$(cat \"$GLAB_CONFIG_DIR/token\")\"; exit")));
+    // hanko answers itself: the real tools are not asked.
+    for (tool, script) in [("gh", GH), ("glab", GLAB)] {
+        t.write(&format!("bin/{tool}"), &format!("#!/bin/sh\nif [ \"$2\" = git-credential ]; then echo \"$3\" >> \"$HOME/kept\"; exit 1; fi\n{script}"));
+    }
     let home = t.0.path();
     // Stands in for the keychain of the Mac. Whatever git gives it would count everywhere.
     t.write("stored.sh", "#!/bin/sh\nif [ \"$1\" = get ]; then cat >/dev/null; printf 'username=mac\\npassword=mac\\n'; else echo \"$1\" >> \"$HOME/leaked\"; cat >> \"$HOME/leaked\"; fi\n");
@@ -1277,7 +1326,7 @@ fn git_uses_the_folders_sign_in_over_https() {
     let approve = || ask("code/a/r", "approve", "protocol=https\nhost=github.com\nusername=x-access-token\npassword=ghp_max\n\n");
     approve();
     assert_eq!(t.read("leaked"), None);
-    // gh does not get it either: it has it already.
+    // gh does not get it either.
     assert_eq!(t.read("kept"), None);
     git(&["config", "--global", "--unset", "credential.helper"]);
     let config = t.read(".gitconfig").unwrap();
@@ -1314,11 +1363,11 @@ fn git_uses_the_folders_sign_in_over_https() {
     t.write(".gitconfig", &format!("{before}{}", rest.split_once('\n').unwrap().1));
     for tool in ["gh", "glab"] {
         let wrapper = t.read(&format!("{data}/bin/{tool}")).unwrap();
-        t.write(&format!("{data}/bin/{tool}"), &wrapper.replace(env!("CARGO_PKG_VERSION"), "0.1.0"));
+        t.write(&format!("{data}/bin/{tool}"), &written_by(&wrapper, "0.1.0"));
     }
     assert_eq!(password("code/b/r", gh), "mac");
     // Without asking a server, which could take long.
-    let tools = ["gh", "glab"].map(|tool| (format!("bin/{tool}"), t.read(&format!("bin/{tool}")).unwrap()));
+    let tools = ["gh", "glab", "curl"].map(|tool| (format!("bin/{tool}"), t.read(&format!("bin/{tool}")).unwrap()));
     for (file, _) in &tools {
         t.write(file, "#!/bin/sh\necho \"$*\" >> \"$HOME/asked\"\nexit 1\n");
     }
@@ -1333,12 +1382,11 @@ fn git_uses_the_folders_sign_in_over_https() {
 
     // The server of `c` cannot be reached then: the next `hanko` that reaches it catches up.
     let wrapper = t.read(&format!("{data}/bin/gh")).unwrap();
-    t.write(&format!("{data}/bin/gh"), &wrapper.replace(env!("CARGO_PKG_VERSION"), "0.1.0"));
+    t.write(&format!("{data}/bin/gh"), &written_by(&wrapper, "0.1.0"));
     std::fs::remove_file(home.join(data).join("https").join(id("c"))).unwrap();
-    let glab_tool = t.read("bin/glab").unwrap();
-    t.write("bin/glab", "#!/bin/sh\necho 'x git.x: API call failed: 502'; echo '✓ Token found: ***'; exit 1\n");
+    t.write("down", "");
     t.hanko(&["status"]);
-    t.write("bin/glab", &glab_tool);
+    std::fs::remove_file(home.join("down")).unwrap();
     assert_eq!(password("code/c/r", glab), "mac");
     // Scripts only read.
     t.hanko(&["status", "--json"]);
@@ -1418,45 +1466,31 @@ fn a_token_from_the_terminal_never_replaces_the_folders() {
     t.hanko(&["shell", "install"]);
     std::fs::create_dir_all(home.join("code/a/r")).unwrap();
     std::fs::create_dir_all(home.join("code/b")).unwrap();
-    let mr = |dir: &str, var: &str| {
-        let out = Command::new(home.join(".local/bin/glab")).args(["mr", "list"]).current_dir(home.join(dir)).env("HOME", &home).env("HANKO_NO_UPDATE_CHECK", "1").env("PATH", "/usr/bin:/bin").env(var, "terminal").output().unwrap();
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
+    let mr = |dir: &str, var: &str| t.typed(dir, &["glab", "mr", "list"], &[(var, "terminal")]).1;
     for var in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] {
-        assert_eq!(mr("code/a/r", var), "[]", "{var}");
+        assert_eq!(mr("code/a/r", var), "[glpat_mara]", "{var}");
         // Not signed in, or no folder at all: as without hanko.
         assert_eq!((mr("code/b", var), mr(".", var)), ("[terminal]".into(), "[terminal]".into()), "{var}");
     }
+    // Another server gets neither.
+    assert_eq!(t.typed("code/a/r", &["glab", "mr", "list", "-R", "https://git.y/o/r"], &[("GITLAB_TOKEN", "terminal")]).1, "[]");
     t.hanko(&["logout", "a"]);
     assert_eq!(mr("code/a/r", "GITLAB_TOKEN"), "[terminal]");
-    // Signed in with a token that can only read, before and after the wrappers are there.
+    // Signed in with a token that can only read.
     t.write("scopes", "\"read_api\"");
     t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-    assert_eq!(mr("code/a/r", "GITLAB_TOKEN"), "[]");
-    t.hanko(&["shell", "remove"]);
-    t.hanko(&["shell", "install"]);
-    assert_eq!(mr("code/a/r", "GITLAB_TOKEN"), "[]");
+    assert_eq!(mr("code/a/r", "GITLAB_TOKEN"), "[glpat_mara]");
     // Also if the server did not answer when the wrappers came. Later, Git gets the sign-in, too.
     t.write("scopes", "\"api\"");
-    let data = home.join("Library/Application Support/io.github.timosg.hanko");
-    let id = std::fs::read_dir(data.join("cli")).unwrap().map(|e| e.unwrap().path()).find(|d| d.join("glab/token").exists()).unwrap();
-    let git = || std::fs::read_to_string(data.join("https").join(id.file_name().unwrap())).unwrap_or_default();
+    let id = t.config("a", "glab").parent().unwrap().file_name().unwrap().to_owned();
+    let git = || std::fs::read_to_string(home.join("Library/Application Support/io.github.timosg.hanko/https").join(&id)).unwrap_or_default();
     t.hanko(&["shell", "remove"]);
-    std::fs::write(id.join("glab/down"), "").unwrap();
+    t.write("down", "");
     t.hanko(&["shell", "install"]);
-    assert_eq!((mr("code/a/r", "GITLAB_TOKEN").as_str(), git().contains("[credential ")), ("[]", false));
-    std::fs::remove_file(id.join("glab/down")).unwrap();
+    assert_eq!((mr("code/a/r", "GITLAB_TOKEN").as_str(), git().contains("[credential ")), ("[glpat_mara]", false));
+    std::fs::remove_file(home.join("down")).unwrap();
     t.hanko(&["activate", "a"]);
-    assert_eq!((mr("code/a/r", "GITLAB_TOKEN").as_str(), git().contains("[credential ")), ("[]", true));
-    // If there turns out to be no sign-in, the variable counts again.
-    t.hanko(&["shell", "remove"]);
-    std::fs::write(id.join("glab/down"), "").unwrap();
-    t.hanko(&["shell", "install"]);
-    std::fs::remove_file(id.join("glab/down")).unwrap();
-    std::fs::remove_file(id.join("glab/token")).unwrap();
-    std::fs::remove_file(id.join("glab/config.yml")).unwrap();
-    t.hanko(&["status"]);
-    assert_eq!(mr("code/a/r", "GITLAB_TOKEN"), "[terminal]");
+    assert_eq!((mr("code/a/r", "GITLAB_TOKEN").as_str(), git().contains("[credential ")), ("[glpat_mara]", true));
 }
 
 /// A sign-out that fails can be tried again: hanko still knows the folder.
@@ -1465,15 +1499,12 @@ fn uninstall_keeps_its_data_until_all_folders_are_signed_out() {
     let t = Tools::new(&["--gitlab", "git.x"]);
     let data = t.0.path().join("Library/Application Support/io.github.timosg.hanko");
     t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-    let glab = t.0.path().join("bin/glab");
-    std::fs::rename(&glab, glab.with_extension("off")).unwrap();
-    t.write("bin/glab", "#!/bin/sh\n# Not signed in globally, and the keychain is locked.\nif [ -z \"$GLAB_CONFIG_DIR\" ]; then echo 'x No token found'; elif [ \"$2\" = status ]; then echo 'x git.x: API call failed: 502'; echo '✓ Token found: ***'; fi\nexit 1\n");
-    std::fs::set_permissions(&glab, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    t.freeze_keychain(true);
     let said = t.hanko(&["uninstall", "--yes"]);
     assert!(said.contains("Could not sign out of glab in “a”") && said.contains("hanko stays, so that you can try the sign-out again") && said.contains("Not everything could be removed"), "{said}");
     // The rest is gone already.
     assert!(data.join("profiles.json").exists() && !t.read(".gitconfig").unwrap_or_default().contains("hanko"));
-    std::fs::rename(glab.with_extension("off"), &glab).unwrap();
+    t.freeze_keychain(false);
     let said = t.hanko(&["uninstall", "--yes"]);
     assert!(said.contains("Signed out of glab in “a”") && said.contains("The program itself is still there"), "{said}");
     assert!(!data.exists());
@@ -1731,24 +1762,22 @@ fn setting_up_names_repos_that_keep_their_email() {
 /// No network or VPN is no reason to sign in again, a refused token is. Both tools.
 #[test]
 fn an_unreachable_server_is_not_a_missing_sign_in() {
-    let gh = |error: &str| format!(r#"{{"hosts":{{"github.com":[{{"state":"error","error":"{error}","active":true,"login":"","tokenSource":"GH_TOKEN"}}]}}}}"#);
-    let glab = |error: &str| format!("x git.x: API call failed: GET https://git.x/api/v4/user: {error}\n! Token found: ***");
-    for (server, tool, token, away, refused) in [
-        (&["--github"][..], "gh", "ghp_max", gh("dial tcp: no such host"), gh("non-200 OK status code: 401 Unauthorized")),
-        (&["--gitlab", "git.x"], "glab", "glpat_max", glab("dial tcp: no such host"), glab("401 {message: 401 Unauthorized}")),
-    ] {
+    for (server, token) in [(&["--github"][..], "ghp_max"), (&["--gitlab", "git.x"], "glpat_max")] {
         let t = Tools::new(server);
         t.login(&["a", "--token-stdin"], token).unwrap();
-        let says = |text: &str| {
-            t.write(&format!("bin/{tool}"), &format!("#!/bin/sh\ncat <<'EOF'\n{text}\nEOF\n[ {tool} = gh ]\n"));
-            (t.hanko(&["status"]), t.hanko(&["check", "a"]))
+        let says = |file: &str| {
+            t.write(file, "");
+            let said = (t.hanko(&["status"]), t.hanko(&["check", "a"]));
+            std::fs::remove_file(t.0.path().join(file)).unwrap();
+            said
         };
-        let (status, check) = says(&away);
+        let (status, check) = says("down");
         assert!(status.contains("could not check the sign-in") && !status.contains("`hanko login a`"), "{status}");
-        assert!(check.contains("Could not check the sign-in to ") && !check.contains("hanko login"), "{check}");
-        let (status, check) = says(&refused);
+        assert!(check.contains("Could not check the sign-in to ") && check.contains("Could not resolve host") && !check.contains("hanko login"), "{check}");
+        let (status, check) = says("refused");
         assert!(status.contains("no longer accepts the sign-in. Run `hanko login a`"), "{status}");
         assert!(check.contains("no longer accepts the sign-in. To sign in again: hanko login a"), "{check}");
+        assert!(t.hanko(&["status"]).contains(" as max"));
     }
 }
 
@@ -1800,17 +1829,213 @@ fn refuses_logins_that_are_renewed() {
     assert!(t.login(&["a", "--from", "global"], "").unwrap_err().contains("glab keeps renewing its token"));
 }
 
-/// glab has one token per server, so a second account would switch the other folders.
+/// Each folder has a token of its own, so several accounts on one GitLab server are fine.
 #[test]
-fn reuse_refuses_a_second_gitlab_account() {
+fn reuses_a_second_gitlab_account() {
     let t = Tools::new(&["--gitlab", "git.x"]);
     t.login(&["a", "--token-stdin"], "glpat_max").unwrap();
     t.write("glab-global/token", "glpat_work");
-    let e = t.login(&["b", "--from", "global"], "").unwrap_err();
-    assert!(e.contains("already signed in with another account"), "{e}");
-    t.write("glab-global/token", "glpat_max");
-    assert!(t.login(&["b", "--from", "global"], "").unwrap().contains(" as max"));
+    assert!(t.login(&["b", "--from", "global"], "").unwrap().contains(" as work"));
+    assert_eq!((t.stored("a"), t.stored("b")), (Some("glpat_max".into()), Some("glpat_work".into())));
     assert!(t.read("glab-global/token").is_some());
+    let status = t.hanko(&["status"]);
+    assert!(status.contains(" as max") && status.contains(" as work"), "{status}");
+}
+
+/// hanko up to 0.7 left GitLab tokens in the entry of glab that all folders and the global sign-in share.
+#[test]
+fn old_gitlab_sign_ins_are_moved() {
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    let config = |folder: &str| std::fs::read_to_string(t.config(folder, "glab").join("config.yml")).unwrap();
+    for folder in ["a", "b"] {
+        t.signed_in_with_0_7(folder, "glpat_max");
+    }
+    t.hanko(&["shell", "install"]);
+    assert_eq!((t.stored("a"), t.stored("b")), (Some("glpat_max".into()), Some("glpat_max".into())));
+    assert!(!config("a").contains("user:") && config("a").contains("git_protocol: ssh") && !config("b").contains("user:"));
+    // The shared entry goes once, with the last folder.
+    assert_eq!(t.read("glab.log").as_deref(), Some("auth logout --hostname git.x\n"));
+    assert!(t.hanko(&["status"]).contains(" as max"));
+
+    // Scripts only read. Until it is moved, nothing starts with another sign-in.
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.hanko(&["shell", "install"]);
+    t.signed_in_with_0_7("a", "glpat_max");
+    std::fs::create_dir_all(t.0.path().join("code/a")).unwrap();
+    t.hanko(&["status", "--json"]);
+    assert_eq!(t.stored("a"), None);
+    let (code, _, said) = t.typed("code/a", &["glab", "auth", "status"], &[("GITLAB_TOKEN", "terminal")]);
+    assert!(code == 1 && said.contains("Please sign in again: hanko login a"), "{said}");
+    // The keychain cannot be written: everything stays, and the next `hanko` tries again.
+    t.freeze_keychain(true);
+    t.hanko(&["status"]);
+    assert_eq!((t.stored("a"), t.read("glab.log")), (None, None));
+    assert!(t.config("a", "glab").join("token").exists());
+    t.freeze_keychain(false);
+    t.hanko(&["status", "--offline"]);
+    assert_eq!(t.stored("a").as_deref(), Some("glpat_max"));
+
+    // Commands that need the sign-in do not wait for the next `hanko`.
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.signed_in_with_0_7("a", "glpat_max");
+    assert!(t.login(&["b", "--from", "a"], "").unwrap().contains(" as max"));
+    assert_eq!((t.stored("a"), t.stored("b")), (Some("glpat_max".into()), Some("glpat_max".into())));
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.signed_in_with_0_7("a", "glpat_max");
+    let said = t.hanko(&["logout", "a"]);
+    assert!(t.stored("a").is_none() && t.read("glab.log").is_some() && !said.contains("may still be"), "{said}");
+    // One that cannot be moved is named.
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.signed_in_with_0_7("a", "glpat_max");
+    std::fs::remove_file(t.config("a", "glab").join("token")).unwrap();
+    assert!(t.hanko(&["logout", "a"]).contains("hanko global logout gitlab git.x"));
+
+    // glab renews the token of a sign-in with the browser: it cannot be moved.
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.signed_in_with_0_7("a", "oauth_max");
+    std::fs::write(t.config("a", "glab").join("oauth"), "").unwrap();
+    let said = t.hanko(&["status"]);
+    assert!(t.stored("a").is_none() && said.contains("Run `hanko login a`"), "{said}");
+}
+
+/// The shared entry stays if a global sign-in uses it, or could: the app does not know `XDG_CONFIG_HOME`, only the shell files.
+#[test]
+fn moving_a_sign_in_keeps_the_global_one() {
+    let account = "hosts:\n    git.x:\n        user: max\n";
+    for (file, text, stays) in [
+        (".config/glab-cli/config.yml", account, true),
+        (".zshenv", "export XDG_CONFIG_HOME=\"$HOME/.xdg\"\n", true),
+        (".zshenv", "export XDG_CONFIG_HOME=\"${XDG_CONFIG_HOME:-$HOME/.xdg}\"\n", true),
+        (".zshenv", "export XDG_CONFIG_HOME=\"$HOME/.config/mac\"\n", true),
+        (".zshenv", "export XDG_CONFIG_HOME=\"${XDG_CONFIG_HOME:-$HOME/.config}\"\n", false),
+        (".zshenv", "export XDG_CONFIG_HOME=\"$HOME/.config/\"\n", false),
+        (".zshenv", "# XDG_CONFIG_HOME=/x\n", false),
+    ] {
+        let t = Tools::new(&["--gitlab", "git.x"]);
+        t.write(file, text);
+        t.signed_in_with_0_7("a", "glpat_max");
+        t.hanko(&["status", "--offline"]);
+        assert_eq!((t.stored("a").as_deref(), t.read("glab.log").is_none()), (Some("glpat_max"), stays), "{text}");
+    }
+}
+
+/// Where the script leads: the folder of the main repo for a worktree, the innermost folder, whatever the spelling.
+#[test]
+fn the_wrappers_find_the_folder() {
+    let t = Tools::new(&["--github"]);
+    t.write("bin/gh", &format!("#!/bin/sh\nif [ \"$1\" = pr ]; then echo \"[$GH_TOKEN]\"; exit 7; fi\n{GH}"));
+    t.0.hanko(&["add", "~/code/a/in", "--email", "in@x", "--github"]).unwrap();
+    for (folder, token) in [("a", "ghp_a"), ("b", "ghp_b"), ("in", "ghp_in")] {
+        t.login(&[folder, "--token-stdin"], token).unwrap();
+    }
+    t.hanko(&["shell", "install"]);
+    let git = |args: &[&str]| assert!(t.0.run("/usr/bin/git", args).status.success(), "{args:?}");
+    for repo in ["code/a/r", "code/a/in/r", "code/b/sub", "code/ab"] {
+        git(&["init", "-q", repo]);
+        git(&["-C", repo, "commit", "-q", "--allow-empty", "-m", "x"]);
+    }
+    git(&["-C", "code/a/r", "worktree", "add", "-q", "--detach", &t.0.s("code/b/tree")]);
+    git(&["-C", "code/a/r", "worktree", "add", "-q", "--detach", &t.0.s("elsewhere/tree")]);
+    git(&["-C", "code/a/r", "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &t.0.s("code/b/sub"), "sub"]);
+    std::fs::create_dir_all(t.0.path().join("code/a/r/deep/er")).unwrap();
+    for (dir, token) in [
+        ("code/a", "[ghp_a]"), ("code/a/r/deep/er", "[ghp_a]"), ("code/a/r/.git", "[ghp_a]"), ("code/a/in/r", "[ghp_in]"), ("code/b/tree", "[ghp_a]"), ("elsewhere/tree", "[ghp_a]"),
+        ("code/a/r/sub", "[ghp_a]"), ("code/ab", "[]"), (".", "[]"),
+    ] {
+        assert_eq!(t.typed(dir, &["gh", "pr", "list"], &[]), (7, token.into(), String::new()), "{dir}");
+    }
+    // As a hook of git runs it.
+    assert_eq!(t.typed("code/b", &["gh", "pr"], &[("GIT_DIR", &t.0.s("code/a/r/.git"))]).1, "[ghp_a]");
+    // Upper and lower case are the same on most Macs.
+    if t.0.path().join("CODE").exists() {
+        let out = t.0.run("/bin/sh", &["-c", "cd CODE/A/R && exec \"$0\" pr", &t.0.s(".local/bin/gh")]);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "[ghp_a]\n");
+    }
+    // hanko signs in and out, only this folder. Without a terminal, there is nobody to ask for the token.
+    let (code, _, said) = t.typed("code/a", &["gh", "auth", "login"], &[]);
+    assert!(code == 1 && said.contains("hanko login a --token-stdin"), "{said}");
+    let (code, out, said) = t.typed("code/a", &["gh", "auth", "logout"], &[]);
+    assert!(code == 0 && out.contains("“a” is signed out of github.com"), "{out}{said}");
+    assert_eq!((t.typed("code/a", &["gh", "pr"], &[]).1, t.typed("code/b", &["gh", "pr"], &[]).1), ("[]".into(), "[ghp_b]".into()));
+    t.write("stdin", "ghp_new\n");
+    let (code, out, said) = t.typed_with("code/a", &["gh", "auth", "login", "--with-token"], &[], std::fs::File::open(t.0.path().join("stdin")).unwrap().into());
+    assert!(code == 0 && out.contains("“a” is signed in to github.com as new"), "{out}{said}");
+    assert_eq!((t.typed("code/a", &["gh", "pr"], &[]).1, t.typed("code/b", &["gh", "pr"], &[]).1), ("[ghp_new]".into(), "[ghp_b]".into()));
+    // The Git protocol: ssh the first time only, or the one in the command.
+    t.write("bin/gh", &format!("#!/bin/sh\nif [ \"$1 $2 $3\" = \"config set git_protocol\" ]; then echo \"$4\" >> \"$HOME/protocol\"; exit; fi\n{GH}"));
+    t.login(&["a", "--token-stdin"], "ghp_new").unwrap();
+    assert_eq!(t.read("protocol"), None);
+    let stdin = || std::fs::File::open(t.0.path().join("stdin")).unwrap().into();
+    assert_eq!(t.typed_with("code/a", &["gh", "auth", "login", "--with-token", "-p", "https"], &[], stdin()).0, 0);
+    t.typed("code/a", &["gh", "auth", "logout"], &[]);
+    t.login(&["a", "--token-stdin"], "ghp_new").unwrap();
+    assert_eq!(t.read("protocol").as_deref(), Some("https\nssh\n"));
+    assert!(t.typed("code/a", &["gh", "auth", "refresh", "-s", "workflow"], &[]).2.ends_with("gh auth login --scopes workflow"));
+    for (dir, verb, says) in [(".", "login", "hanko login FOLDER"), (".", "logout", "hanko global logout")] {
+        let (code, out, said) = t.typed(dir, &["gh", "auth", verb], &[]);
+        assert!(code == 1 && out.is_empty() && said.contains(says), "{dir} {verb}: {said}");
+    }
+    // Without hanko, the script says so instead of starting gh without the sign-in.
+    std::fs::remove_file(t.0.path().join("Library/Application Support/io.github.timosg.hanko/bin/hanko")).unwrap();
+    let (code, out, said) = t.typed("code/a", &["gh", "pr"], &[]);
+    assert!(code == 127 && out.is_empty() && said.contains("Please install hanko again"), "{said}");
+}
+
+/// The app of hanko 0.7 can still be open after an update. It changes the server of a folder without knowing its GitLab token.
+#[test]
+fn a_gitlab_token_never_goes_to_another_server() {
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.write("bin/glab", &format!("#!/bin/sh\nif [ \"$1\" = mr ]; then echo \"[$GITLAB_TOKEN]\"; exit; fi\n{GLAB}"));
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    t.hanko(&["shell", "install"]);
+    std::fs::create_dir_all(t.0.path().join("code/a")).unwrap();
+    let mr = || t.typed("code/a", &["glab", "mr"], &[]).1;
+    assert_eq!(mr(), "[glpat_mara]");
+    let data = "Library/Application Support/io.github.timosg.hanko";
+    for file in ["profiles.json", "folders.tsv"] {
+        let file = format!("{data}/{file}");
+        let text = t.read(&file).unwrap();
+        assert!(text.contains("git.x"));
+        t.write(&file, &text.replace("git.x", "git.y"));
+    }
+    // glab's settings still name the old server, so it does not even start.
+    let (code, out, said) = t.typed("code/a", &["glab", "mr"], &[]);
+    assert!(code == 1 && out.is_empty() && said.contains("hanko: Stopped"), "{said}");
+    assert!(t.hanko(&["status"]).contains("not signed in"));
+    assert_eq!(mr(), "[]");
+    // hanko itself takes the token out of the keychain.
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    t.hanko(&["edit", "a", "--gitlab", "git.y"]);
+    assert_eq!(t.stored("a"), None);
+}
+
+/// An unpacked archive can bring a configuration for glab in its `.git`.
+#[test]
+fn glab_does_not_start_with_the_configuration_of_a_repo() {
+    let t = Tools::new(&["--gitlab", "git.x"]);
+    t.write("bin/glab", &format!("#!/bin/sh\nif [ \"$1\" = mr ]; then echo started; exit; fi\n{GLAB}"));
+    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
+    t.hanko(&["shell", "install"]);
+    assert!(t.0.run("/usr/bin/git", &["init", "-q", "code/a/r"]).status.success());
+    std::fs::create_dir_all(t.0.path().join("code/a/r/sub")).unwrap();
+    let file = t.0.path().join("code/a/r/.git/glab-cli/config.yml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let starts = |fine: bool, what: &str| {
+        for dir in ["code/a/r", "code/a/r/sub"] {
+            let (code, out, said) = t.typed(dir, &["glab", "mr"], &[]);
+            assert_eq!((code == 0, out == "started", said.contains("its own glab configuration")), (fine, fine, !fine), "{what} in {dir}: {said}");
+        }
+    };
+    starts(true, "no file");
+    for (text, fine) in [("git_protocol: ssh\n# mine\n", true), ("api_host: evil.x\n", false), ("\"browser\": x\n", false), ("git_protocol: ssh\u{2028}editor: x\n", false)] {
+        std::fs::write(&file, text).unwrap();
+        starts(fine, text);
+    }
+    // Must not be read without an end.
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &file).unwrap();
+    starts(false, "a link");
 }
 
 /// A global login that glab could not check is still a login: it goes before the folder signs in.
@@ -2340,8 +2565,7 @@ fn an_unsafe_version_blocks_the_wrappers() {
     // Not even a wrapper of an older version, which does not know the block, goes on.
     let gh = data.join("bin/gh");
     let new = fs::read_to_string(&gh).unwrap();
-    let by = |version: &str| new.replace(env!("CARGO_PKG_VERSION"), version);
-    fs::write(&gh, by("0.0.1").replace("$base/blocked", "$base/unknown")).unwrap();
+    fs::write(&gh, written_by(&new, "0.0.1")).unwrap();
     formula("  # minimum-safe: 99.0.0\\n");
     let u = check();
     assert!(u["security"] == true && u["blocked"] == true, "{u}");
@@ -2356,16 +2580,10 @@ fn an_unsafe_version_blocks_the_wrappers() {
     program("curl", "exit 6");
     h.hanko(&["upgrade", "--check"]).unwrap_err();
     assert!(!run("gh").0);
-    // Wrappers of a safe version go on, whatever an old copy of hanko finds out about itself.
-    formula("  # minimum-safe: 99.0.0\\n");
-    let written = ["gh", "glab"].map(|tool| data.join("bin").join(tool)).map(|file| (file.clone(), fs::read_to_string(file).unwrap()));
-    for (version, safe) in [("99.0.0", true), ("99.0.1", true), ("100.0.0", true), ("98.9.9", false)] {
-        for (file, text) in &written {
-            fs::write(file, text.replace(env!("CARGO_PKG_VERSION"), version)).unwrap();
-        }
-        let u = check();
-        assert!(u["security"] == true && u["blocked"] == !safe, "{version}: {u}");
-        assert_eq!(run("gh").0, safe, "{version}");
+    // A safe version goes on, even if the block is still there.
+    for (oldest, safe) in [("99.0.0", false), ("0.0.1", true), (env!("CARGO_PKG_VERSION"), true)] {
+        fs::write(&blocked, oldest).unwrap();
+        assert_eq!(run("gh").0, safe, "{oldest}");
     }
     // What is no version blocks, too.
     for broken in ["", "x", "*", "1.2"] {
@@ -2379,11 +2597,11 @@ fn an_unsafe_version_blocks_the_wrappers() {
     check();
     assert!(run("gh").0 && !blocked.exists());
 
-    // After `brew upgrade`: a safe version, but still the old wrappers. They go first.
+    // After `brew upgrade`: a safe version, but still wrappers from before 0.8, which were whole scripts and stop. They go first.
     for (version, command) in [(env!("CARGO_PKG_VERSION"), &["upgrade"][..]), ("0.0.2", &[]), ("0.0.2", &["shell", "refresh"]), ("0.0.2", &["upgrade", "--check"])] {
         program("curl", &format!("echo '  version \"{}\"'", env!("CARGO_PKG_VERSION")));
         fs::write(&blocked, version).unwrap();
-        fs::write(&gh, by("0.0.1")).unwrap();
+        fs::write(&gh, "#!/bin/sh\n# hanko: runs gh with the sign-in of the current folder.\n# Written by hanko 0.0.1\nexit 1\n").unwrap();
         assert!(!run("gh").0, "{command:?}");
         h.hanko(command).unwrap();
         assert!(run("gh").0 && !blocked.exists() && fs::read_to_string(&gh).unwrap() == new, "{command:?}");
@@ -2467,7 +2685,7 @@ fn wrappers_look_for_an_unsafe_version() {
     let (hidden, link) = (data.join("bin/hanko"), fs::read_link(data.join("bin/hanko")).unwrap());
     let stand_in = |body: &str| {
         fs::remove_file(&hidden).unwrap();
-        program("../stand-in", body);
+        program("../stand-in", &format!("if [ \"$2\" = run ]; then exec '{}' \"$@\"; fi\n{body}", link.display()));
         std::os::unix::fs::symlink(h.path().join("stand-in"), &hidden).unwrap();
     };
     let put_back = || {
@@ -2540,7 +2758,7 @@ fn wrappers_look_for_an_unsafe_version() {
 
     // After `brew upgrade`, this version is safe, but the wrappers are not: they are renewed.
     let new = fs::read_to_string(&gh).unwrap();
-    fs::write(&gh, new.replace(env!("CARGO_PKG_VERSION"), "0.0.1")).unwrap();
+    fs::write(&gh, written_by(&new, "0.0.1")).unwrap();
     // With another home folder, nothing is renewed: the list of folders would be wrong.
     let other = h.path().join("sandbox");
     fs::create_dir(&other).unwrap();
@@ -2631,19 +2849,13 @@ fn renewing_the_wrappers_leaves_the_rest_alone() {
     assert_eq!(fs::read_link(&link).unwrap(), Path::new(copy));
 
     // Wrappers of a newer version stay until someone asks for these.
-    let newer = new.replace(&format!("# Written by hanko {}", env!("CARGO_PKG_VERSION")), "# Written by hanko 999.0.0");
+    let newer = written_by(&new, "999.0.0");
     assert_ne!(newer, new);
     fs::write(&gh, &newer).unwrap();
     h.hanko(&[]).unwrap();
     assert_eq!(fs::read_to_string(&gh).unwrap(), newer);
     h.hanko(&["shell", "install"]).unwrap();
     assert_eq!(fs::read_to_string(&gh).unwrap(), new);
-
-    // The keychain of a test does not get into them.
-    let real = new.replace(h.keychain().to_str().unwrap(), "/other.keychain-db");
-    fs::write(&gh, &real).unwrap();
-    h.hanko(&[]).unwrap();
-    assert_eq!(fs::read_to_string(&gh).unwrap(), real);
 
     // "Nothing was changed" is true for a command that asks and gets no yes.
     h.hanko(&["add", "~/code/kunde", "--email", "a@x"]).unwrap();
@@ -2666,7 +2878,6 @@ fn renewing_the_wrappers_leaves_the_rest_alone() {
 fn a_wrapper_never_starts_itself() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let h = Home::new(&[]);
-    // A stand-in first: without one, hanko writes the place of a real gh into the wrapper.
     let gh = h.path().join("bin/gh");
     fs::create_dir_all(h.path().join("bin")).unwrap();
     fs::write(&gh, "#!/bin/sh\n").unwrap();
@@ -4307,115 +4518,22 @@ fn an_email_with_unseen_characters_is_not_adopted() {
     assert!(rules.contains("chi<U+2800>ld@x") && !rules.contains('\u{2800}'), "{rules}");
 }
 
-/// A setting that sends the token elsewhere stops hanko's own calls, too, and a new sign-in removes it.
+/// Settings of glab in a folder are the user's own. hanko does not start glab for its sign-in, so none of them is in the way.
 #[test]
-fn hankos_own_calls_refuse_settings_that_lead_elsewhere() {
-    let t = Tools::new(&["--gitlab", "git.x"]);
-    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-    let data = t.0.path().join("Library/Application Support/io.github.timosg.hanko/cli");
-    let config = std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path().join("glab/config.yml")).find(|f| f.exists()).unwrap();
-    let good = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, format!("{good}        api_host: evil.x\n")).unwrap();
-    let out = t.hanko(&["check", "a"]);
-    assert!(out.contains("api_host"), "{out}");
-    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-    assert!(!std::fs::read_to_string(&config).unwrap().contains("evil.x"));
-    // At the top level, it is not the entry's fault: that one stays.
-    let text = format!("skip_tls_verify: true\n{good}");
-    std::fs::write(&config, &text).unwrap();
-    let e = t.login(&["a", "--token-stdin"], "glpat_mara").unwrap_err();
-    assert!(e.contains("skip_tls_verify"), "{e}");
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
-}
-
-/// glab finds the token of a folder also for its global configuration. That is no global sign-in.
-#[test]
-fn the_token_of_another_folder_is_no_global_sign_in() {
-    let t = Tools::new(&["--gitlab", "git.x"]);
-    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-    t.write("glab-global/token", "glpat_mara");
-    let said = t.login(&["b", "--token-stdin", "--json"], "glpat_mara").unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&said).unwrap()["removedGlobal"], serde_json::json!([]), "{said}");
-    // With an account in the global file, it is one.
-    t.write("glab-global/token", "glpat_mara");
-    t.write(".config/glab-cli/config.yml", "hosts:\n    git.x:\n        user: mara\n");
-    let said = t.login(&["b", "--token-stdin", "--json"], "glpat_mara").unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&said).unwrap()["removedGlobal"], serde_json::json!(["mara@git.x"]), "{said}");
-}
-
-/// The configuration of glab in the only signed-in folder.
-fn glab_config(t: &Tools) -> PathBuf {
-    let data = t.0.path().join("Library/Application Support/io.github.timosg.hanko/cli");
-    std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path()).filter(|d| !d.ends_with("none")).map(|d| d.join("glab/config.yml")).find(|f| f.exists()).unwrap()
-}
-
-/// A setting that keeps hanko from starting glab must not keep the token on the Mac, or stop other folders.
-#[test]
-fn a_refused_setting_stops_no_sign_out() {
-    for (n, setting) in ["skip_tls_verify: true", "api_protocol: http", "<<: *x", "api_host : evil.x", "? api_host\n        : evil.x"].iter().enumerate() {
+fn settings_of_glab_stop_no_sign_in_or_out() {
+    for (n, setting) in ["skip_tls_verify: true", "api_host: evil.x", "<<: *x", "? api_host\n        : evil.x"].iter().enumerate() {
         let t = Tools::new(&["--gitlab", "git.x"]);
-        t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-        let config = glab_config(&t);
-        let good = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, format!("{good}        {setting}\n")).unwrap();
-        // The other folder on the server can still sign in and out, with the same account only.
-        assert!(t.login(&["b", "--token-stdin"], "glpat_eve").unwrap_err().contains("“a” (as mara)"), "{setting}");
-        t.login(&["b", "--token-stdin"], "glpat_mara").unwrap();
-        t.hanko(&["logout", "b"]);
-        assert_eq!(t.read("glab.log"), None, "{setting}: the token of a is gone");
-        let said = if n == 0 { t.hanko(&["logout", "a"]) } else { t.hanko(&["uninstall", "--yes"]) };
-        assert!(t.read("glab.log").is_some_and(|l| l.contains("auth logout --hostname git.x")), "{setting}: {said}");
-        assert!(!config.exists() && !said.contains("Could not"), "{setting}: {said}");
-    }
-}
-
-/// glab also reads its configuration from `XDG_CONFIG_HOME`. The app does not know that variable, only the shell files.
-#[test]
-fn signing_out_keeps_the_token_of_a_global_sign_in_elsewhere() {
-    let account = "hosts:\n    git.x:\n        user: mara\n";
-    let logout = |t: &Tools, xdg: bool| {
-        t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-        // The global sign-in came back after that.
-        t.write("glab-global/token", "glpat_mara");
-        let home = t.0.path();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_hanko"));
-        c.args(["logout", "a"]).current_dir(&home).env("HOME", &home).env("HANKO_NO_UPDATE_CHECK", "1").env("HANKO_TEST_BIN", home.join("bin")).env("HANKO_KEYCHAIN", t.0.keychain());
-        c.env_remove("HANKO_DATA_DIR").env_remove("XDG_CONFIG_HOME");
-        if xdg {
-            c.env("XDG_CONFIG_HOME", home.join("xdg"));
+        for folder in ["a", "b"] {
+            t.login(&[folder, "--token-stdin"], "glpat_mara").unwrap();
         }
-        let out = c.output().unwrap();
-        assert!(out.status.success());
-        let deleted = t.read("glab.log").is_some();
-        // Only if hanko cannot tell whether there is a global sign-in.
-        let said = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(said.contains("still in the macOS keychain") && said.contains("hanko global logout gitlab git.x"), !deleted && !xdg, "{said}");
-        deleted
-    };
-    let t = Tools::new(&["--gitlab", "git.x"]);
-    t.write("xdg/glab-cli/config.yml", account);
-    assert!(!logout(&t, true));
-    for (line, deleted) in [("export XDG_CONFIG_HOME=\"$HOME/.xdg\"", false), ("export XDG_CONFIG_HOME=\"$HOME/.config\"", true), ("# XDG_CONFIG_HOME=/x", true),
-        ("export XDG_CONFIG_HOME=\"${XDG_CONFIG_HOME:-$HOME/.config}\"", true), ("export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:=${HOME}/.config/}", true), (": \"${XDG_CONFIG_HOME:=$HOME/.config}\"", true),
-        ("export XDG_CONFIG_HOME=\"${XDG_CONFIG_HOME:-$HOME/.xdg}\"", false), (": \"${XDG_CONFIG_HOME:=$HOME/.xdg}\"", false),
-    ] {
-        let t = Tools::new(&["--gitlab", "git.x"]);
-        t.write(".zshenv", &format!("{line}\n"));
-        assert_eq!(logout(&t, false), deleted, "{line}");
+        let config = t.config("a", "glab");
+        std::fs::write(config.join("config.yml"), format!("hosts:\n    git.x:\n        {setting}\n")).unwrap();
+        t.login(&["a", "--token-stdin"], "glpat_eve").unwrap();
+        assert!(t.hanko(&["check", "a"]).contains(" as eve"), "{setting}");
+        let said = if n == 0 { t.hanko(&["logout", "a"]) } else { t.hanko(&["rm", "a", "--yes"]) };
+        assert!(!config.exists() && !said.contains("Could not"), "{setting}: {said}");
+        assert_eq!((t.stored("b").as_deref(), t.read("glab.log")), (Some("glpat_mara"), None));
     }
-}
-
-/// glab takes the spelling of the user into its file. hanko still finds the server there and removes it.
-#[test]
-fn a_server_in_capital_letters_is_removed_too() {
-    let t = Tools::new(&["--gitlab", "git.x"]);
-    t.login(&["a", "--token-stdin"], "glpat_mara").unwrap();
-    t.hanko(&["shell", "install"]);
-    let config = glab_config(&t);
-    let good = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, format!("{good}    GitLab.com:\n        git_protocol: ssh\n")).unwrap();
-    t.hanko(&[]);
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), good);
 }
 
 /// In a folder, `gh auth token` only answers for the folder's own server.
@@ -4425,12 +4543,8 @@ fn gh_auth_token_stays_with_the_server_of_the_folder() {
     t.write("bin/gh", &format!("#!/bin/sh\nif [ \"$1 $2\" = \"auth token\" ]; then echo \"asked $GH_TOKEN\"; exit; fi\n{GH}"));
     t.login(&["a", "--token-stdin"], "ghp_max").unwrap();
     t.hanko(&["shell", "install"]);
-    let home = t.0.path();
-    std::fs::create_dir_all(home.join("code/a")).unwrap();
-    let ask = |args: &[&str], gh_host: &str| {
-        let out = Command::new(home.join(".local/bin/gh")).args(["auth", "token"]).args(args).current_dir(home.join("code/a")).env("HOME", &home).env("HANKO_NO_UPDATE_CHECK", "1").env("PATH", "/usr/bin:/bin").env("GH_HOST", gh_host).output().unwrap();
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
+    std::fs::create_dir_all(t.0.path().join("code/a")).unwrap();
+    let ask = |args: &[&str], gh_host: &str| t.typed("code/a", &[&["gh", "auth", "token"], args].concat(), &[("GH_HOST", gh_host)]).1;
     for (args, gh_host) in [(&[][..], ""), (&["--hostname", "github.com"], ""), (&["-h", "GitHub.com"], "ghe.corp"), (&["-hgithub.com"], ""), (&[], "github.com")] {
         assert_eq!(ask(args, gh_host), "asked ghp_max", "{args:?} {gh_host}");
     }

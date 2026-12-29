@@ -3,7 +3,7 @@
 //!
 //! The block is rewritten by the app itself; bytes outside it stay
 //! identical. Outside the block the app only changes things on explicit
-//! request (adopting a rule, editing the global identity), via `git config --file`
+//! request: it takes out a rule that it adopts, and edits the global identity via `git config --file`
 //! (git's own writer); only a new `[user]` section above the rules it inserts itself.
 //! The block as a whole can move down, past the user's lines. Every write of `~/.gitconfig`
 //! or of an adopted native file is preceded by a timestamped backup.
@@ -277,18 +277,19 @@ const BOM: char = '\u{feff}';
 
 /// One section of `~/.gitconfig`. Comments and empty lines before a header belong to the section
 /// below them.
-struct Section {
-    name: String,
-    sub: Option<String>,
+pub(crate) struct Section {
+    /// In lower case.
+    pub(crate) name: String,
+    pub(crate) sub: Option<String>,
     /// `(key in lower case, value)`
-    settings: Vec<(String, String)>,
-    managed: bool,
+    pub(crate) settings: Vec<(String, String)>,
+    pub(crate) managed: bool,
     /// Where the header starts, and where the last setting ends.
-    start: usize,
+    pub(crate) start: usize,
     end: usize,
 }
 
-fn sections(content: &str) -> Vec<Section> {
+pub(crate) fn sections(content: &str) -> Vec<Section> {
     let (mut out, mut managed, mut start): (Vec<Section>, _, _) = (vec![], false, 0);
     for (end, line) in logical_lines(content) {
         let mut text = line.trim_start_matches(BOM).trim();
@@ -297,6 +298,7 @@ fn sections(content: &str) -> Vec<Section> {
         } else if !text.is_empty() && !text.starts_with(['#', ';']) {
             if text.starts_with('[') {
                 let (name, sub) = native::parse_header(text).unwrap_or_default();
+                let start = start + if line.starts_with(BOM) { BOM.len_utf8() } else { 0 };
                 out.push(Section { name, sub, settings: vec![], managed, start, end });
                 // git allows a setting behind the header: `[user] name = Max`.
                 text = native::header_end(text).map_or("", |at| text[at + 1..].trim());
@@ -442,88 +444,6 @@ fn move_block(content: &str, to: usize) -> Result<String, String> {
 fn above_rules(sections: &[Section], home: &Path) -> Option<usize> {
     let first = sections.iter().position(|s| s.managed || layers(s, home).iter().any(|l| l.condition.is_some()))?;
     Some(first.checked_sub(1).map_or(0, |i| sections[i].end))
-}
-
-/// Stands in for hanko's block while git edits the rest of the file. A section
-/// header, so git never treats it as a comment belonging to the section above.
-const BLOCK_PLACEHOLDER: &str = "[hanko-block-placeholder-7f3a9c]\n";
-
-/// Replaces the managed block by [`BLOCK_PLACEHOLDER`]. Returns the masked
-/// text and the block (`None` if there is none).
-fn mask_block(content: &str) -> (String, Option<String>) {
-    match find_block(content) {
-        Ok(Some((start, end))) => {
-            let mut block = content[start..end].to_string();
-            // The placeholder is a whole line; remember a missing final newline.
-            if !block.ends_with('\n') {
-                block.push('\n');
-            }
-            (format!("{}{BLOCK_PLACEHOLDER}{}", &content[..start], &content[end..]), Some(block))
-        }
-        _ => (content.to_string(), None),
-    }
-}
-
-/// Puts the block back where the placeholder is. Errors (and nothing gets
-/// written) if git dropped or duplicated the placeholder.
-fn unmask_block(edited: &str, block: Option<&str>) -> Result<String, String> {
-    let Some(block) = block else { return Ok(edited.to_string()) };
-    if edited.matches(BLOCK_PLACEHOLDER).count() != 1 {
-        return Err("~/.gitconfig: the hanko block could not be kept while removing the rule. Nothing was changed.".into());
-    }
-    Ok(edited.replacen(BLOCK_PLACEHOLDER, block, 1))
-}
-
-/// Another section header, for the same reason: the comments below a rule are the user's.
-const RULE_END: &str = "[hanko-rule-end-7f3a9c]\n";
-
-/// Puts [`RULE_END`] below the last setting of the section whose header is on `line` (1-based).
-fn mark_rule_end(content: &str, line: usize) -> String {
-    let (mut at, mut end, mut continued) = (0, 0, false);
-    for (n, l) in (1..).zip(content.split_inclusive('\n')) {
-        let text = l.trim();
-        if n > line && !continued && text.starts_with('[') {
-            break;
-        }
-        at += l.len();
-        if n == line || (n > line && (continued || !(text.is_empty() || text.starts_with(['#', ';'])))) {
-            end = at;
-            continued = text.ends_with('\\');
-        }
-    }
-    let (rule, rest) = content.split_at(end);
-    let newline = if rule.ends_with('\n') { "" } else { "\n" };
-    format!("{rule}{newline}{RULE_END}{rest}")
-}
-
-/// A private scratch file (mode 0600) in the temp folder, deleted on drop.
-struct ScratchFile(PathBuf);
-
-impl ScratchFile {
-    fn create(contents: &str) -> Result<Self, String> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        loop {
-            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("hanko-gitconfig-{}-{n}", std::process::id()));
-            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
-                Ok(mut f) => {
-                    let scratch = ScratchFile(path);
-                    f.write_all(contents.as_bytes()).map_err(|e| format!("Could not write the working copy of ~/.gitconfig: {e}"))?;
-                    return Ok(scratch);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("Could not create the working copy of ~/.gitconfig: {e}")),
-            }
-        }
-    }
-}
-
-impl Drop for ScratchFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 pub struct GitConfigPaths {
@@ -1041,43 +961,16 @@ impl GitConfigPaths {
         self.backups().iter().filter(|b| !before.contains(b)).for_each(|b| drop(fs::remove_file(b)));
     }
 
-    /// Removes a native `[includeIf "<condition>"]` section outside the
-    /// block (after adopting it), using `git config --remove-section`.
+    /// Removes the user's `[includeIf "<condition>"]` section, from its header to its last setting (after adopting it). All other bytes stay
+    /// as they are: `git config --remove-section` would also take the comments below, and with them the start of hanko's block.
     /// The caller makes the backup.
-    ///
-    /// git counts comment lines that follow a section as part of it and
-    /// removes them too, which would take `# >>> hanko >>>` with it when the
-    /// block sits right below the section. So git works on a copy in which
-    /// the block is a one-line placeholder section (git stops at a section
-    /// header); the block goes back in unchanged and the result is written
-    /// atomically. Comments of the user below the section stay the same way.
     pub fn remove_native_section(&self, condition: &str) -> Result<(), String> {
         let content = self.read_gitconfig()?.unwrap_or_default();
-        let matches: Vec<_> = native::parse_rules(&content).into_iter().filter(|r| r.condition == condition).collect();
-        if matches.len() != 1 || matches[0].managed {
+        let matches: Vec<Section> = sections(&content).into_iter().filter(|s| s.name == "includeif" && s.sub.as_deref() == Some(condition)).collect();
+        let [Section { managed: false, start, end, .. }] = matches[..] else {
             return Err(format!("There is not exactly one rule {condition:?} outside the hanko block"));
-        }
-        let target = self.gitconfig_target();
-        let (masked, block) = mask_block(&content);
-        let line = native::parse_rules(&masked).iter().find(|r| r.condition == condition).map_or(1, |r| r.line);
-        let copy = ScratchFile::create(&mark_rule_end(&masked, line))?;
-        let git = paths::resolve_bin("git")?;
-        // `[includeif …]` works as well, but git removes only what is spelled the same.
-        let header = content.lines().nth(matches[0].line - 1).unwrap_or_default().trim_start().trim_start_matches('[').trim_start();
-        let keyword = header.get(.."includeIf".len()).filter(|k| k.eq_ignore_ascii_case("includeIf")).unwrap_or("includeIf");
-        let section = format!("{keyword}.{condition}");
-        let out = proc::run(
-            &git,
-            &["config", "--file", &copy.0.to_string_lossy(), "--remove-section", &section],
-            None,
-            proc::GIT_TIMEOUT,
-        )?;
-        if !out.success() {
-            return Err(format!("Could not remove the rule from ~/.gitconfig: {}", out.combined()));
-        }
-        let edited = fs::read_to_string(&copy.0).map_err(|e| format!("Could not read the working copy of ~/.gitconfig: {e}"))?;
-        let new = unmask_block(&edited.replacen(RULE_END, "", 1), block.as_deref())?;
-        fsutil::write_atomic(&target, new.as_bytes())
+        };
+        fsutil::write_atomic(&self.gitconfig_target(), [&content[..start], &content[end..]].concat().as_bytes())
     }
 
     /// Changes `[user]` in `~/.gitconfig` (the identity outside all rules).
@@ -1475,8 +1368,7 @@ mod tests {
         assert!(set().unwrap().is_none());
     }
 
-    /// git removes comments that follow a section together with it; the
-    /// block's start marker directly below the adopted rule must survive.
+    /// The block's start marker directly below the adopted rule must survive, and so must the user's comments.
     #[test]
     fn removing_a_rule_right_above_the_block_keeps_the_block() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1494,12 +1386,19 @@ mod tests {
         assert!(!after.contains("/g/"), "{after}");
         assert!(after.contains("/u/") && after.ends_with(&block), "{after}");
         assert!(g.has_block().unwrap());
-        assert!(!after.contains("placeholder"), "{after}");
 
         // No block at all: plain removal.
         fs::write(home.join(".gitconfig"), "[includeIf \"gitdir:~/x/\"]\n\tpath = ~/x\n# note\n").unwrap();
         g.remove_native_section("gitdir:~/x/").unwrap();
         assert_eq!(fs::read_to_string(home.join(".gitconfig")).unwrap(), "# note\n");
+
+        // The last line may have no end, and the file a mark at its start.
+        fs::write(home.join(".gitconfig"), "\u{feff}[includeIf \"gitdir:~/x/\"] path = ~/x\n[a]\n\tb = c").unwrap();
+        g.remove_native_section("gitdir:~/x/").unwrap();
+        assert_eq!(fs::read_to_string(home.join(".gitconfig")).unwrap(), "\u{feff}[a]\n\tb = c");
+        fs::write(home.join(".gitconfig"), "[a]\n\tb = c\n[includeif \"gitdir:~/x/\"]\n\tpath = ~/x").unwrap();
+        g.remove_native_section("gitdir:~/x/").unwrap();
+        assert_eq!(fs::read_to_string(home.join(".gitconfig")).unwrap(), "[a]\n\tb = c\n");
 
         // Comments below a rule belong to the next one, and those inside go with it.
         let rest = "\n# --- B, ask Tom ---\n[includeIf \"gitdir:~/b/\"]\n\tpath = ~/b\n";
@@ -1509,14 +1408,6 @@ mod tests {
             g.remove_native_section("gitdir:~/a/").unwrap();
             assert_eq!(fs::read_to_string(home.join(".gitconfig")).unwrap(), format!("# A\n{rest}"), "{rule:?}");
         }
-    }
-
-    #[test]
-    fn unmask_refuses_a_lost_placeholder() {
-        let (masked, block) = mask_block(&format!("[a]\n{BEGIN}\n{END}\n"));
-        assert_eq!(masked, format!("[a]\n{BLOCK_PLACEHOLDER}"));
-        assert!(unmask_block("[a]\n", block.as_deref()).is_err());
-        assert_eq!(unmask_block(&masked, block.as_deref()).unwrap(), format!("[a]\n{BEGIN}\n{END}\n"));
     }
 
     #[test]

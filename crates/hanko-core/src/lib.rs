@@ -22,5 +22,8 @@ pub mod uninstall;
 pub mod update;
 
 mod hanko;
+mod migrate;
+mod wrapper;
 
 pub use hanko::*;
+pub use wrapper::run as run_tool;

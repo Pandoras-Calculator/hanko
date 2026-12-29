@@ -86,7 +86,7 @@ pub struct FolderLogin {
 pub struct FolderLogout {
     #[serde(flatten)]
     pub status: forge::AuthStatus,
-    /// A token stayed in the keychain because something that hanko cannot see may use it.
+    /// A token from an older version of hanko may still be in the keychain.
     pub warning: Option<String>,
 }
 
@@ -128,14 +128,6 @@ impl Drop for Lock {
     }
 }
 
-/// What a folder's server says about its sign-in, see [`Hanko::use_https`].
-enum SignIn {
-    Works { can_push: bool },
-    /// It did not answer, or no longer takes the token.
-    Unchecked,
-    Missing,
-}
-
 impl Hanko {
     /// With the data folder from [`paths::data_dir`].
     pub fn open() -> Result<Self, String> {
@@ -152,7 +144,7 @@ impl Hanko {
         })
     }
 
-    /// Keeps the wrappers' view of the folders, the real glab/gh binaries and the `hanko`
+    /// Keeps the wrappers, their view of the folders and the `hanko`
     /// command in the wrapper folder current: afterwards it is this program.
     pub fn refresh(&self) -> Result<(), String> {
         self.locked(|| {
@@ -162,6 +154,7 @@ impl Hanko {
             }
             // Before the servers are asked: that can fail or take long.
             update::unblock(&self.data_dir);
+            self.scope.move_sign_ins(&self.store.load()?);
             self.use_https(&self.store.load()?)
         })
     }
@@ -174,10 +167,23 @@ impl Hanko {
             let outdated = self.scope.installed() && self.scope.is_outdated();
             self.scope.write_map(&self.store.load()?)?;
             self.scope.renew()?;
+            // Only now: the wrappers of an older version would not find the tokens any more.
+            self.scope.move_sign_ins(&self.store.load()?);
             // The wrappers are this version's now.
             update::unblock(&self.data_dir);
             if outdated { self.connect_https() } else { Ok(()) }
         })
+    }
+
+    /// Before a command that changes sign-ins. The wrappers of an older version would not find the tokens any more, so they go first. Under the lock.
+    pub(crate) fn move_old_sign_ins(&self) -> Result<(), String> {
+        let profiles = self.store.load()?;
+        if self.scope.has_old_sign_ins(&profiles) {
+            // What fails here is no reason to stop.
+            let _ = self.scope.renew();
+            self.scope.move_sign_ins(&profiles);
+        }
+        Ok(())
     }
 
     /// Lets git over https use the sign-in of those of `profiles` that have one. Under the lock.
@@ -186,45 +192,25 @@ impl Hanko {
             return Ok(());
         }
         let missing: Vec<&Profile> = profiles.iter().filter(|p| !self.scope.knows_sign_in(p) && self.scope.has_folder_login(p)).collect();
-        // Asked, because a folder can be there without a sign-in: glab creates it whenever it runs.
-        let found = proc::for_each(&missing, |p| match self.scope.folder_status(p) {
-            Ok(s) if s.authenticated => SignIn::Works { can_push: self.can_push(p) },
-            Ok(s) if !s.has_login() => SignIn::Missing,
-            _ => SignIn::Unchecked,
-        });
-        missing.iter().zip(found).try_for_each(|(p, found)| match found {
-            SignIn::Works { can_push } => self.scope.add_https(p, can_push),
-            SignIn::Unchecked => self.scope.note_unchecked(p),
-            SignIn::Missing => self.scope.forget_unchecked(p),
-        })?;
+        // One whose server does not answer is for the next time.
+        let found = proc::for_each(&missing, |p| self.scope.folder_status(p).is_ok_and(|s| s.authenticated).then(|| self.can_push(p)));
+        missing.iter().zip(found).filter_map(|(p, can_push)| Some((p, can_push?))).try_for_each(|(p, can_push)| self.scope.add_https(p, can_push))?;
         self.connect_https()
     }
 
     /// Catches up on [`Hanko::use_https`] for a folder that was signed in with an older version, or whose
     /// server could not be reached before, now that
-    /// it says the folder is signed in. Or notes that it could not say so. Nobody asked for it, so errors do not matter: the next time tries again.
+    /// it says the folder is signed in. Nobody asked for it, so errors do not matter: the next time tries again.
     pub fn notice_sign_in(&self, profile_id: &str, status: &forge::AuthStatus) {
-        if !self.scope.installed() {
-            return;
+        if self.scope.installed() && status.authenticated {
+            let _ = self.locked_by_itself(|| self.use_https(&[self.store.get(profile_id)?]));
         }
-        let _ = self.locked_by_itself(|| {
-            let p = self.store.get(profile_id)?;
-            match status {
-                _ if self.scope.knows_sign_in(&p) => Ok(()),
-                s if s.authenticated => self.use_https(&[p]),
-                s if s.has_login() => self.scope.note_unchecked(&p),
-                _ => self.scope.forget_unchecked(&p),
-            }
-        });
     }
 
     /// What the token of a folder that is signed in may do. Asks the server.
     pub(crate) fn scopes(&self, p: &Profile) -> Option<Vec<String>> {
         let (forge, host) = (p.forge?, p.forge_host.as_deref()?);
-        let mut token = match forge {
-            Forge::Gitlab => glab::token(&self.scope.folder_cfg(&p.id, forge).ok()?, host).ok()?,
-            Forge::Github => keychain::read(&p.id).ok()??,
-        };
+        let mut token = keychain::read(forge, host, &p.id).ok()??;
         let scopes = forge::token_scopes(forge, host, &token);
         forge::wipe(&mut token);
         scopes
@@ -250,9 +236,10 @@ impl Hanko {
         self.scope.has_https(p) && self.git().block_entries().is_ok_and(|e| GitConfigPaths::is_applied_in(&e, p))
     }
 
-    /// [`Hanko::refresh_quietly`] only if the wrappers or their list of folders are outdated. `brew upgrade` cannot do it.
+    /// [`Hanko::refresh_quietly`] only if the wrappers, their list of folders or a sign-in are from an older version. `brew upgrade` cannot do it.
     pub fn renew_wrappers(&self) -> Result<(), String> {
-        if self.scope.installed() && (self.scope.is_outdated() || self.scope.has_old_map() || self.store.load().is_ok_and(|p| self.scope.has_stray_servers(&p))) {
+        let old_wrappers = self.scope.installed() && (self.scope.is_outdated() || self.scope.has_old_map());
+        if old_wrappers || self.store.load().is_ok_and(|p| self.scope.has_old_sign_ins(&p)) {
             return self.refresh_quietly();
         }
         update::unblock(&self.data_dir);
@@ -262,7 +249,7 @@ impl Hanko {
     /// The daily look for a newer version that a wrapper in `base` starts in the background. Nobody reads along.
     pub fn look_for_wrapper(&self, base: &Path) {
         let Some(_only) = update::lock(base) else { return };
-        // After a plain `brew upgrade`, this version is safe and the wrappers may not be: they go first. Only in
+        // After a plain `brew upgrade`, the wrappers may be old: they go first. Only in
         // the usual data folder of this `HOME`: a sandbox can have another one, and the list of folders would be written for that.
         if self.data_dir == base && paths::is_usual_data_dir(base, &self.home) {
             let _ = self.renew_wrappers();
@@ -627,39 +614,37 @@ impl Hanko {
     }
 
     /// Stores `profile` as it is and brings an applied folder up to date. Under the lock.
-    /// The keychain entry of a GitHub token does not say which server it is for. So before the
+    /// The keychain entry of a token does not say which server it is for. So before the
     /// folder moves to another one, the token is gone: if hanko is interrupted, the folder is
     /// signed out, and the old token never goes to the new server.
     pub(crate) fn save_locked(&self, profile: Profile) -> Result<SaveResult, String> {
-        let Some((prev, mut token)) = self.withdraw_token(&profile)? else { return self.save_moved(profile) };
+        let Some((prev, forge, mut token)) = self.withdraw_token(&profile)? else { return self.save_moved(profile) };
         let result = self.save_moved(profile);
         // Back only if the folder is still at the old server.
         let stayed = result.is_err() && self.store.get(&prev.id).is_ok_and(|p| (p.forge, &p.forge_host) == (prev.forge, &prev.forge_host));
-        let host = prev.forge_host.as_deref().unwrap_or_default();
-        let back = if stayed { keychain::store(&prev.id, &format!("hanko: GitHub token for {} ({host})", prev.name), &token) } else { Ok(()) };
+        let back = if stayed { keychain::store(forge, prev.forge_host.as_deref().unwrap_or_default(), &prev.id, &keychain::label(&prev, ""), &token) } else { Ok(()) };
         forge::wipe(&mut token);
         match (result, back) {
-            (Err(e), Err(_)) => Err(with_note(&e, "The GitHub token of the folder could not be restored. Please sign in again.")),
+            (Err(e), Err(_)) => Err(with_note(&e, "The token of the folder could not be restored. Please sign in again.")),
             (r, _) => r,
         }
     }
 
-    /// Takes the folder's GitHub token out of the keychain if `new` is on another server.
-    fn withdraw_token(&self, new: &Profile) -> Result<Option<(Profile, String)>, String> {
+    /// Takes the folder's token out of the keychain if `new` is on another server.
+    fn withdraw_token(&self, new: &Profile) -> Result<Option<(Profile, Forge, String)>, String> {
         let Ok(prev) = self.store.get(&new.id) else { return Ok(None) };
         let draft = profiles::normalize(new.clone(), &self.home)?;
-        if prev.forge != Some(Forge::Github) || (prev.forge, &prev.forge_host) == (draft.forge, &draft.forge_host) {
-            return Ok(None);
-        }
+        let Some(forge) = prev.forge.filter(|_| (prev.forge, &prev.forge_host) != (draft.forge, &draft.forge_host)) else { return Ok(None) };
         let refuse = |e: String| {
-            format!("Could not delete the current GitHub token\nIt would go to the new server otherwise. The folder stays with its current server.{}{e}", forge::DETAILS)
+            format!("Could not delete the current token\nIt would go to the new server otherwise. The folder stays with its current server.{}{e}", forge::DETAILS)
         };
-        let Some(mut token) = keychain::read(&prev.id).map_err(refuse)? else { return Ok(None) };
-        if let Err(e) = keychain::delete(&prev.id) {
+        let host = prev.forge_host.as_deref().unwrap_or_default();
+        let Some(mut token) = keychain::read(forge, host, &prev.id).map_err(refuse)? else { return Ok(None) };
+        if let Err(e) = keychain::delete(forge, host, &prev.id) {
             forge::wipe(&mut token);
             return Err(refuse(e));
         }
-        Ok(Some((prev, token)))
+        Ok(Some((prev, forge, token)))
     }
 
     /// [`Hanko::save_locked`] once no token can go to a wrong server any more.
@@ -707,10 +692,7 @@ impl Hanko {
         }
         // Another server or forge: the old folder login no longer applies.
         if let Some(prev) = previous.as_ref().filter(|prev| prev.forge.is_some() && (prev.forge, &prev.forge_host) != (saved.forge, &saved.forge_host)) {
-            let others: Vec<Profile> = s.load()?.into_iter().filter(|o| o.id != prev.id).collect();
-            // What a failed sign-out leaves would still count as a sign-in, and glab would go on with it.
-            let purged = scope.folder_purge(prev, &others).or_else(|e| scope.remove_folder_dirs(&prev.id).map_err(|more| format!("{e}\n{more}")).and(Err(e)));
-            let failed = purged.unwrap_or_else(|e| Some(logout_warning(prev, &e)));
+            let failed = scope.folder_logout(prev).unwrap_or_else(|e| Some(logout_warning(prev, &e)));
             warning = [warning, failed].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"));
         }
         scope.write_map(&s.load()?)?;
@@ -724,6 +706,7 @@ impl Hanko {
         self.locked(|| {
             let (s, scope) = (&self.store, &self.scope);
             let removed = s.get(profile_id)?;
+            self.move_old_sign_ins()?;
             let mut entries = g.block_entries()?;
             let was_applied = GitConfigPaths::is_applied_in(&entries, &removed);
             let own = removed.entries();
@@ -742,8 +725,7 @@ impl Hanko {
             let rest = s.load()?;
             scope.write_map(&rest)?;
             // Logout last: if a step above fails, the folder is still complete, login included.
-            // glab/gh login of the folder: gone with it (shared keychain entries stay).
-            let mut warning = scope.folder_purge(&removed, &rest).unwrap_or_else(|e| Some(logout_warning(&removed, &e)));
+            let mut warning = scope.folder_logout(&removed).unwrap_or_else(|e| Some(logout_warning(&removed, &e)));
             if let Err(e) = scope.remove_folder_dirs(&removed.id) {
                 warning = Some(warning.map_or(e.clone(), |w| format!("{w}\n{e}")));
             }
@@ -1073,14 +1055,17 @@ impl Hanko {
         Ok(vec![gitlab, github])
     }
 
-    /// Removes a global login for one server: from the config, and from the keychain unless
-    /// a folder still uses the entry. Returns whether there was one.
+    /// Removes a global login for one server, also from the keychain. Returns whether there was one.
     pub fn global_logout(&self, forge: Forge, host: &str) -> Result<bool, String> {
         let host = profiles::validate_host(host)?;
-        self.locked(|| self.scope.global_logout(forge, &host, &self.store.load()?, None))
+        self.locked(|| {
+            // Folders that still use the same entry of the keychain keep their sign-in.
+            self.move_old_sign_ins()?;
+            self.scope.global_logout(forge, &host, &self.store.load()?, None)
+        })
     }
 
-    /// glab/gh login of one folder, read from the folder's own config.
+    /// glab/gh login of one folder, checked with its server.
     pub fn auth_status(&self, profile_id: &str) -> Result<forge::AuthStatus, String> {
         let p = self.profile(profile_id)?;
         self.scope.folder_status(&p)
@@ -1098,34 +1083,29 @@ impl Hanko {
 
     /// Logs the folder in. The caller wipes `token` afterwards.
     /// 1. Ask the server whose token it is; nothing changes if it says no.
-    /// 2. GitLab: refuse if another folder on the server uses another account: glab has
-    ///    one token per server; it would switch silently. GitHub folders each keep their
-    ///    own token, so any number of tokens (e.g. one per organisation) can coexist.
-    /// 3. Remove a global login for the server: it would apply everywhere.
-    /// 4. Store the token for the folder: glab in its own config (keychain), GitHub in
-    ///    hanko's keychain entry for the folder, then drop an older gh login of the folder.
+    /// 2. Remove a global login for the server: it would apply everywhere.
+    /// 3. Store the token in the folder's own keychain entry. So any number of tokens can coexist, also on one
+    ///    server (e.g. one per organisation).
     pub fn login(&self, profile_id: &str, token: &str) -> Result<FolderLogin, String> {
         self.locked(|| {
             let (s, scope) = (&self.store, &self.scope);
             let (p, forge, host) = folder_cli(s, profile_id)?;
             let info = forge::check_token(forge, &host, token)?;
             let profiles = s.load()?;
-            self.check_account(&p, forge, &host, &info.login, &profiles)?;
+            // They may share an entry of the keychain with the global sign-in, which goes now.
+            self.move_old_sign_ins()?;
             let mut removed_global = vec![];
-            // Unknown is not "none": it would stay unnoticed, and with GitLab use the new token.
+            // Unknown is not "none": it would stay unnoticed.
             let global = forge::status(&Cfg::Global, forge, &host).map_err(|e| {
                 format!("Could not check the global sign-in to {host}\nIt would still apply everywhere. The folder is not signed in, and nothing was changed. Please try again.{}{e}", forge::DETAILS)
             })?;
             if global.has_login() {
-                let removed = scope
+                scope
                     .global_logout(forge, &host, &profiles, Some(token))
                     .map_err(|e| format!("Could not remove the global sign-in to {host}\nThe folder is not signed in. If there are several global accounts, some may already be signed out.{}{e}", forge::DETAILS))?;
-                // glab also finds the token of another folder here.
-                if removed {
-                    removed_global = global.accounts.iter().map(|a| format!("{}@{host}", a.login)).collect();
-                }
+                removed_global = global.accounts.iter().map(|a| format!("{}@{host}", a.login)).collect();
             }
-            let result = self.store_login(&p, forge, &host, &info, token, &profiles).map_err(|e| {
+            let result = self.store_login(&p, forge, &info, token, &profiles).map_err(|e| {
                 if removed_global.is_empty() {
                     return e;
                 }
@@ -1135,50 +1115,48 @@ impl Hanko {
         })
     }
 
-    /// Refuses `login` if another folder on the GitLab server uses another account.
-    pub(crate) fn check_account(&self, p: &Profile, forge: Forge, host: &str, login: &str, profiles: &[Profile]) -> Result<(), String> {
-        let taken = self.scope.account_conflicts(forge, p, host, login, profiles)?;
-        if taken.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "{host} is already signed in with another account\n{} uses one account per server for all folders. Signed in: {}. \
-             The token belongs to {login}. Please sign out there first, or use a token of that account. Nothing was changed.",
-            forge.cli(),
-            taken.join(", ")
-        ))
+    /// What gh and glab use for git in this folder, for example to clone: `ssh` or `https`.
+    pub fn set_git_protocol(&self, profile_id: &str, protocol: &str) -> Result<(), String> {
+        self.locked(|| {
+            let (p, forge, host) = folder_cli(&self.store, profile_id)?;
+            let dir = self.scope.folder_dir(&p.id, forge)?;
+            fsutil::ensure_private_dir(&dir)?;
+            if forge == Forge::Github {
+                return gh::set_git_protocol(&Cfg::Folder(dir), protocol);
+            }
+            glab::note_server(&dir, Some(&host))?;
+            glab::set_git_protocol(&Cfg::Folder(dir), &host, protocol)
+        })
     }
 
     /// Stores a checked token for the folder. Under the lock.
-    pub(crate) fn store_login(&self, p: &Profile, forge: Forge, host: &str, info: &forge::TokenInfo, token: &str, profiles: &[Profile]) -> Result<forge::LoginResult, String> {
-        // The gh wrapper reads the server from here: after an interrupted change it may be the old one.
+    pub(crate) fn store_login(&self, p: &Profile, forge: Forge, info: &forge::TokenInfo, token: &str, profiles: &[Profile]) -> Result<forge::LoginResult, String> {
+        paths::resolve_bin(forge.cli())?;
+        // The wrapper reads the server from here: after an interrupted change it may be the old one.
         self.scope.write_map(profiles)?;
-        let cfg = self.scope.ensure_folder_cfg(&p.id, forge)?;
-        let mut result = match forge {
-            Forge::Gitlab => forge::login(&cfg, forge, host, token),
-            Forge::Github => gh::login_folder(&cfg, &p.id, &format!("hanko: GitHub token for {} ({}@{host})", p.name, info.login), host, token).map(|mut r| {
-                // Older login of the folder in gh's shared entries: no longer used.
-                if let Err(e) = self.scope.release_shared(p, forge, host, profiles) {
-                    r.warning = Some(format!("Could not remove the old gh sign-in of the folder: {e}"));
-                }
-                r
-            }),
-        }?;
-        result.scopes = info.scopes.clone();
+        let dir = self.scope.folder_dir(&p.id, forge)?;
+        fsutil::ensure_private_dir(&dir)?;
+        // Only the first time: later, it is the user's choice.
+        if forge == Forge::Github && !self.scope.has_token(p) {
+            gh::set_git_protocol(&Cfg::Folder(dir), "ssh")?;
+        }
+        keychain::store(forge, p.forge_host.as_deref().unwrap_or_default(), &p.id, &keychain::label(p, &info.login), token)?;
+        let mut result = forge::LoginResult { status: forge::AuthStatus::signed_in(forge, p.forge_host.as_deref().unwrap_or_default(), &info.login), warning: None, scopes: info.scopes.clone() };
         // With a token that can only read, git keeps the sign-in it had: a push would fail.
         let https = self.scope.add_https(p, forge::can_push(forge, info.scopes.as_deref()));
         if let Err(e) = https.and_then(|()| self.connect_https()) {
-            result.warning = Some(result.warning.map_or(https_warning(&e), |w| format!("{w}\n{}", https_warning(&e))));
+            result.warning = Some(https_warning(&e));
         }
         Ok(result)
     }
 
-    /// Logs the folder out; a keychain entry another folder still uses stays.
+    /// Logs the folder out.
     pub fn logout(&self, profile_id: &str) -> Result<FolderLogout, String> {
         self.locked(|| {
             let (p, _, _) = folder_cli(&self.store, profile_id)?;
             let profiles = self.store.load()?;
-            let warning = self.scope.folder_logout(&p, &profiles)?;
+            self.move_old_sign_ins()?;
+            let warning = self.scope.folder_logout(&p)?;
             self.scope.write_map(&profiles)?;
             Ok(FolderLogout { status: self.scope.folder_status(&p)?, warning })
         })
@@ -1252,7 +1230,10 @@ impl Hanko {
         let g = self.git();
         // Before the lock: taking it would create `.lock` in a folder that is not hanko's.
         uninstall::check_data_dir(&self.data_dir, &self.home)?;
-        self.locked(|| uninstall::run(&g, &self.scope, &self.store.load()?))
+        self.locked(|| {
+            self.move_old_sign_ins()?;
+            uninstall::run(&g, &self.scope, &self.store.load()?)
+        })
     }
 }
 

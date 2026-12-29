@@ -109,8 +109,14 @@ enum Cmd {
         /// First open the page for creating a token
         #[arg(long)]
         open: bool,
+        /// More permissions to fill in on that page, for example `workflow,read:project`
+        #[arg(long, value_name = "LIST", conflicts_with = "token_stdin")]
+        scopes: Option<String>,
+        /// What gh or glab uses for Git, for example to clone (default: ssh, or what is set already)
+        #[arg(long, value_name = "PROTOCOL", value_parser = ["ssh", "https"])]
+        git_protocol: Option<String>,
         /// Reuse a sign-in instead of a new token: a folder, `global` or `global:ACCOUNT`
-        #[arg(long, value_name = "SOURCE", conflicts_with_all = ["token_stdin", "open"])]
+        #[arg(long, value_name = "SOURCE", conflicts_with_all = ["token_stdin", "open", "scopes", "git_protocol"])]
         from: Option<String>,
     },
     /// Sign out of glab/gh for this folder
@@ -308,6 +314,13 @@ struct EditArgs {
 /// when it is closed; `None` in a build without it.
 pub fn run(args: impl IntoIterator<Item = OsString>, window: Option<fn() -> Result<(), String>>) -> i32 {
     let mut args: Vec<OsString> = args.into_iter().collect();
+    // The wrappers: `hanko shell run DATA-FOLDER gh …`. Before clap, because everything after it belongs to gh or glab.
+    if let [_, shell, run, base, tool, rest @ ..] = args.as_slice()
+        && shell == "shell"
+        && run == "run"
+    {
+        return hanko_core::run_tool(Path::new(base), tool, rest);
+    }
     // `hanko help add`, as in git, gh and brew. Not a command of its own in the list.
     if args.get(1).is_some_and(|a| a == "help") {
         args.remove(1);
@@ -469,7 +482,7 @@ fn dispatch(h: &Hanko, out: &Out, cmd: Cmd) -> Result<(), String> {
             let r = h.login_from(&p.id, &login_source(h, &from)?.0)?;
             out.json_or(&r, || logged_in(out, &p, &r))
         }
-        Cmd::Login { folder, token_stdin, open, .. } => login(h, out, &folder, token_stdin, open),
+        Cmd::Login { folder, token_stdin, open, scopes, git_protocol, .. } => login(h, out, &folder, token_stdin, open, scopes.as_deref().unwrap_or(""), git_protocol.as_deref()),
         Cmd::Logout { folder } => {
             let p = h.find(&folder)?;
             let r = h.logout(&p.id)?;
@@ -1052,28 +1065,36 @@ fn edit(h: &Hanko, out: &Out, a: EditArgs) -> Result<(), String> {
     })
 }
 
-fn login(h: &Hanko, out: &Out, folder: &str, token_stdin: bool, open: bool) -> Result<(), String> {
+fn login(h: &Hanko, out: &Out, folder: &str, token_stdin: bool, open: bool, scopes: &str, git_protocol: Option<&str>) -> Result<(), String> {
+    if !scopes.is_empty() && !forge::are_scopes(scopes) {
+        return Err("--scopes needs names of permissions\nSeparate them with commas, for example: --scopes workflow,read:project".into());
+    }
     let p = h.find(folder)?;
     let (Some(forge), Some(host)) = (p.forge, p.forge_host.clone()) else {
         return Err(format!("“{}” has no sign-in set up. Run `hanko edit {} --gitlab HOST` or use `--github`", p.name, p.name));
     };
-    if open {
-        forge::open_token_page(forge, &host)?;
+    // Before a page opens for nothing.
+    if !token_stdin && !std::io::stdin().is_terminal() {
+        return Err(format!("No terminal to enter the token\nPass it with: hanko login {} --token-stdin", p.name));
+    }
+    if open && let Err(e) = forge::open_token_page(forge, &host, scopes) {
+        // The address follows, so it goes on without the page.
+        eprintln!("{}", hanko_core::proc::one_line(&e));
     }
     let mut token = if token_stdin {
         let mut t = String::new();
         std::io::stdin().read_to_string(&mut t).map_err(|e| e.to_string())?;
         t
     } else {
-        if !std::io::stdin().is_terminal() {
-            return Err("No terminal to enter the token: pass it with --token-stdin".into());
-        }
-        eprintln!("Token for {} on {host} ({}). The input stays hidden.", forge.cli(), forge.token_page_url(&host));
+        eprintln!("Token for {} on {host} ({}). The input stays hidden.", forge.cli(), forge.token_page_url(&host, scopes));
         rpassword::prompt_password("Token: ").map_err(|e| e.to_string())?
     };
     let result = out.while_waiting(&format!("Asking {host}"), || h.login(&p.id, token.trim()));
     forge::wipe(&mut token);
-    let r = result?;
+    let mut r = result?;
+    if let Some(Err(e)) = git_protocol.map(|protocol| h.set_git_protocol(&p.id, protocol)) {
+        r.result.warning.get_or_insert(e);
+    }
     out.json_or(&r, || {
         logged_in(out, &p, &r);
         if h.has_https(&p) {
